@@ -28,8 +28,6 @@ import json
 import os
 from collections.abc import AsyncIterator, Callable
 
-from fastapi import FastAPI
-
 from omnigent.inner.executor import (
     Executor,
     ExecutorConfig,
@@ -50,6 +48,7 @@ from omnigent.inner.model_auth import ProviderAuthRequired
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.inner.sandbox import harness_sandbox_preparation, validate_harness_sandbox
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 _SCRIPT_ENV_VAR = "MOCK_EXECUTOR_SCRIPT"
 _CAPTURE_PATH_ENV_VAR = "MOCK_EXECUTOR_CAPTURE_PATH"
@@ -307,7 +306,7 @@ _SCRIPTS: dict[str, Callable[[], Executor]] = {
 }
 
 
-def create_app() -> FastAPI:
+def create_app() -> HarnessApp:
     """
     Build the fixture FastAPI app for whichever script the
     ``MOCK_EXECUTOR_SCRIPT`` env var selects.
@@ -326,5 +325,4 @@ def create_app() -> FastAPI:
     builder = _SCRIPTS.get(script_name)
     if builder is None:
         raise ValueError(f"unknown mock script {script_name!r}; available: {sorted(_SCRIPTS)}")
-    adapter = ExecutorAdapter(executor_factory=builder)
-    return adapter.build()
+    return ExecutorAdapter(executor_factory=builder)

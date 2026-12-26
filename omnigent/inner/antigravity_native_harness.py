@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI
-
 from omnigent.inner.antigravity_native_executor import AntigravityNativeExecutor
 from omnigent.inner.executor import Executor
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 
 def _build_antigravity_native_executor() -> Executor:
@@ -19,11 +18,10 @@ def _build_antigravity_native_executor() -> Executor:
     return AntigravityNativeExecutor()
 
 
-def create_app() -> FastAPI:
+def create_app() -> HarnessApp:
     """
-    Build the ``antigravity-native`` harness FastAPI app.
+    Build the ``antigravity-native`` harness.
 
-    :returns: The FastAPI app from :class:`ExecutorAdapter`.
+    :returns: The :class:`ExecutorAdapter` that drives the executor.
     """
-    adapter = ExecutorAdapter(executor_factory=_build_antigravity_native_executor)
-    return adapter.build()
+    return ExecutorAdapter(executor_factory=_build_antigravity_native_executor)

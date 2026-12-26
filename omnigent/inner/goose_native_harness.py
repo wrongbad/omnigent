@@ -19,11 +19,10 @@ the Goose TUI's own approval as the sole tool gate.
 
 from __future__ import annotations
 
-from fastapi import FastAPI
-
 from omnigent.inner.executor import Executor
 from omnigent.inner.goose_native_executor import GooseNativeExecutor
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 
 def _build_goose_native_executor() -> Executor:
@@ -31,7 +30,6 @@ def _build_goose_native_executor() -> Executor:
     return GooseNativeExecutor()
 
 
-def create_app() -> FastAPI:
-    """Build the goose-native harness's FastAPI app (required entry point)."""
-    adapter = ExecutorAdapter(executor_factory=_build_goose_native_executor)
-    return adapter.build()
+def create_app() -> HarnessApp:
+    """Build the goose-native harness (required entry point)."""
+    return ExecutorAdapter(executor_factory=_build_goose_native_executor)

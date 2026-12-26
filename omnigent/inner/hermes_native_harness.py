@@ -20,11 +20,10 @@ to the web UI by :mod:`omnigent.harnesses.hermes_native.permissions`.
 
 from __future__ import annotations
 
-from fastapi import FastAPI
-
 from omnigent.inner.executor import Executor
 from omnigent.inner.hermes_native_executor import HermesNativeExecutor
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 
 def _build_hermes_native_executor() -> Executor:
@@ -32,7 +31,6 @@ def _build_hermes_native_executor() -> Executor:
     return HermesNativeExecutor()
 
 
-def create_app() -> FastAPI:
-    """Build the hermes-native harness's FastAPI app (required entry point)."""
-    adapter = ExecutorAdapter(executor_factory=_build_hermes_native_executor)
-    return adapter.build()
+def create_app() -> HarnessApp:
+    """Build the hermes-native harness (required entry point)."""
+    return ExecutorAdapter(executor_factory=_build_hermes_native_executor)

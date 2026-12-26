@@ -36,7 +36,7 @@ from typing import Any
 
 import pytest
 
-from omnigent.inner.executor import TurnComplete
+from omnigent.inner.executor import InterruptOutcome, TurnComplete
 from omnigent.inner.pi_executor import (
     PiExecutor,
     _PiRpcSession,
@@ -137,9 +137,9 @@ async def test_interrupt_handler_kills_wedged_pi_subprocess_after_failed_abort(
         )
         adapter._turn_finished = asyncio.Event()
 
-        response = await asyncio.wait_for(adapter._handle_interrupt_event(), timeout=1.0)
+        response = await asyncio.wait_for(adapter.interrupt_turn(), timeout=1.0)
 
-        assert response.status_code == 204
+        assert response is InterruptOutcome.INTERRUPTED
         assert adapter._executor is None
         cleanup = adapter._abandoned_executor_cleanup
         assert cleanup is not None

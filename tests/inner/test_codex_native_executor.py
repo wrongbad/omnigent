@@ -52,6 +52,7 @@ from omnigent.inner.executor import (
 )
 from omnigent.inner.native_attachments import attachment_cache_dir
 from omnigent.native.input_diagnostics import input_delivery_scope
+from tests._helpers.acp import harness_client
 from tests.harnesses.codex_native.forwarder._support import _deliver_to_parent, _RecordingClient
 
 # A 1x1 transparent PNG, base64-encoded — a real decodable image small
@@ -2513,7 +2514,6 @@ def test_resize_notice_and_framework_context_preserve_native_input(
     if submission_fails:
         import time
 
-        import httpx
         from fastapi import HTTPException
 
         from omnigent.entities import Conversation
@@ -2545,9 +2545,6 @@ def test_resize_notice_and_framework_context_preserve_native_input(
 
         async def retry():
             adapter = ExecutorAdapter(executor_factory=lambda: executor)
-            app = adapter.build()
-            app.state.conversation_id = conversation.id
-            app.state.harness_auth_token = "spawn-token"
             responses = []
 
             async def capture(response):
@@ -2559,12 +2556,8 @@ def test_resize_notice_and_framework_context_preserve_native_input(
                 data={"role": "user", "content": [{"type": "input_text", "text": "inspect this"}]},
             )
             try:
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app),
-                    base_url="http://harness.example.test",
-                    headers={"Authorization": "Bearer spawn-token"},
-                    event_hooks={"response": [capture]},
-                ) as client:
+                async with harness_client(adapter, conversation.id) as (client, _):
+                    client.event_hooks = {"response": [capture]}
                     with pytest.raises(HTTPException) as rejected:
                         await _forward_native_terminal_message(
                             client,
@@ -4869,9 +4862,6 @@ async def test_context_transport_failure_preserves_active_turn_through_scaffold(
         adapter = ExecutorAdapter(
             executor_factory=lambda: CodexNativeExecutor(bridge_dir=tmp_path)
         )
-        app = adapter.build()
-        app.state.conversation_id = state.session_id
-        app.state.harness_auth_token = "spawn-token"
         now = int(time.time())
         conversation = Conversation(
             id=state.session_id,
@@ -4915,13 +4905,9 @@ async def test_context_transport_failure_preserves_active_turn_through_scaffold(
         try:
             async with (
                 asyncio.timeout(5),
-                httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app),
-                    base_url="http://harness.example.test",
-                    headers={"Authorization": "Bearer spawn-token"},
-                    event_hooks={"response": [capture]},
-                ) as client,
+                harness_client(adapter, conversation.id) as (client, _),
             ):
+                client.event_hooks = {"response": [capture]}
                 with pytest.raises(HTTPException) as rejected:
                     await forward(client)
                 assert rejected.value.status_code == 502

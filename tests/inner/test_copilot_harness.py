@@ -17,7 +17,7 @@ import pytest
 
 from omnigent.inner import copilot_harness as ch
 from omnigent.inner.copilot_executor import CopilotExecutor
-from omnigent.planes.routes import iter_effective_routes
+from tests._helpers.acp import harness_client
 
 
 @pytest.fixture(autouse=True)
@@ -94,13 +94,10 @@ def test_build_executor_threads_os_env_bundle_dir_and_ambient_token(
     assert executor._github_token == "gho_ambient"  # ambient fallback
 
 
-def test_create_app_exposes_executor_adapter_routes() -> None:
-    app = ch.create_app()
-    paths = {route.path for route in iter_effective_routes(app.routes)}
-    # The ExecutorAdapter wires the harness HTTP contract — assert the real
-    # endpoints exist, not merely that the object has a ``routes`` attribute.
-    assert "/health" in paths
-    assert any("/v1/sessions/" in p and p.endswith("/events") for p in paths)
+async def test_create_app_serves_the_harness() -> None:
+    """``create_app()`` builds without the vendor CLI or SDK, and answers over ACP."""
+    async with harness_client(ch.create_app()) as (client, _):
+        assert (await client.get("/health")).status_code == 200
 
 
 def test_gateway_unset_keeps_github_backend() -> None:

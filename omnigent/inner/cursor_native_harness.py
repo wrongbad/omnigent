@@ -20,11 +20,10 @@ assume Omnigent connector/tool deny-policies constrain a cursor-native session.
 
 from __future__ import annotations
 
-from fastapi import FastAPI
-
 from omnigent.inner.cursor_native_executor import CursorNativeExecutor
 from omnigent.inner.executor import Executor
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 
 def _build_cursor_native_executor() -> Executor:
@@ -32,7 +31,6 @@ def _build_cursor_native_executor() -> Executor:
     return CursorNativeExecutor()
 
 
-def create_app() -> FastAPI:
-    """Build the cursor-native harness's FastAPI app (required entry point)."""
-    adapter = ExecutorAdapter(executor_factory=_build_cursor_native_executor)
-    return adapter.build()
+def create_app() -> HarnessApp:
+    """Build the cursor-native harness (required entry point)."""
+    return ExecutorAdapter(executor_factory=_build_cursor_native_executor)

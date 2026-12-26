@@ -28,9 +28,15 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
-from omnigent.inner.executor import Executor, ExecutorRuntimeConnection, TurnComplete
+from omnigent.inner.executor import (
+    Executor,
+    ExecutorRuntimeConnection,
+    InterruptOutcome,
+    TurnComplete,
+)
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+from tests._helpers.acp import harness_client
 from tests._helpers.polling import poll_until_async
 
 _TEST_HARNESS_NAME = "executor_adapter_fixture"
@@ -620,17 +626,10 @@ async def test_executor_policy_failure_releases_turn_for_corrected_retry(
         factory.side_effect = lambda: failed_executor
     session_id = "conv_factory_policy_retry"
     adapter = ExecutorAdapter(executor_factory=factory, session_key=session_id)
-    app = adapter.build()
-    app.state.conversation_id = session_id
-    app.state.harness_auth_token = "spawn-token"
     try:
         async with (
             asyncio.timeout(5),
-            httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app),
-                base_url="http://harness",
-                headers={"Authorization": "Bearer spawn-token"},
-            ) as client,
+            harness_client(adapter, session_id) as (client, _),
         ):
             event_url = f"/v1/sessions/{session_id}/events"
             async with client.stream("POST", event_url, json=_start_turn_body()) as response:
@@ -3679,7 +3678,7 @@ async def test_interrupt_drops_inner_session_synchronously() -> None:
     ``ctx.cancelled`` *between* streamed events. If the turn is blocked
     awaiting the first token, or torn down via HTTP disconnect, that check is
     skipped, the client survives, and the next turn reuses it and flushes the
-    abandoned generation. ``_handle_interrupt_event`` must drop the session
+    abandoned generation. ``interrupt_turn`` must drop the session
     itself, synchronously, so neither can happen. Reverting that drop leaves
     ``executor.interrupted == []`` and fails this test.
     """
@@ -3696,9 +3695,9 @@ async def test_interrupt_drops_inner_session_synchronously() -> None:
     ctx = TurnContext(response_id="resp_1", event_queue=_aio.Queue(), cancelled=_aio.Event())
     adapter._in_flight["resp_1"] = ctx
 
-    resp = await adapter._handle_interrupt_event()
+    resp = await adapter.interrupt_turn()
 
-    assert resp.status_code == 204
+    assert resp is InterruptOutcome.INTERRUPTED
     assert ctx.cancelled.is_set()  # base handling still runs
     assert executor.interrupted == ["sk"], (
         "interrupt must drop the inner session so the next turn rebuilds fresh "
@@ -3722,9 +3721,12 @@ class _ConfirmedStopExecutor(Executor):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("confirmed", "expected_status"), [(True, 204), (False, 503)])
+@pytest.mark.parametrize(
+    ("confirmed", "expected_outcome"),
+    [(True, InterruptOutcome.INTERRUPTED), (False, InterruptOutcome.FAILED)],
+)
 async def test_interrupt_response_requires_confirmed_executor_stop(
-    confirmed: bool, expected_status: int
+    confirmed: bool, expected_outcome: InterruptOutcome
 ) -> None:
     """A harness that requires stop proof returns an error when it cannot confirm."""
     import asyncio as _aio
@@ -3738,9 +3740,9 @@ async def test_interrupt_response_requires_confirmed_executor_stop(
     ctx = TurnContext(response_id="resp_1", event_queue=_aio.Queue(), cancelled=_aio.Event())
     adapter._in_flight["resp_1"] = ctx
 
-    response = await adapter._handle_interrupt_event()
+    response = await adapter.interrupt_turn()
 
-    assert response.status_code == expected_status
+    assert response is expected_outcome
     assert ctx.cancelled.is_set() is confirmed
 
 
@@ -3763,9 +3765,9 @@ async def test_confirmed_already_finished_turn_is_not_cancelled() -> None:
     ctx = TurnContext(response_id="resp_1", event_queue=_aio.Queue(), cancelled=_aio.Event())
     adapter._in_flight["resp_1"] = ctx
 
-    response = await adapter._handle_interrupt_event()
+    response = await adapter.interrupt_turn()
 
-    assert response.status_code == 200
+    assert response is InterruptOutcome.ALREADY_FINISHED
     assert not ctx.cancelled.is_set()
 
 
@@ -3790,11 +3792,11 @@ async def test_confirmation_required_does_not_cancel_context_before_stop() -> No
     adapter._executor = executor
     ctx = TurnContext(response_id="resp_1", event_queue=_aio.Queue(), cancelled=_aio.Event())
     adapter._in_flight["resp_1"] = ctx
-    task = _aio.create_task(adapter._handle_interrupt_event())
+    task = _aio.create_task(adapter.interrupt_turn())
     await reached.wait()
     assert not ctx.cancelled.is_set()
     release.set()
-    assert (await task).status_code == 503
+    assert await task is InterruptOutcome.FAILED
     assert not ctx.cancelled.is_set()
 
 
@@ -3955,7 +3957,7 @@ async def _interrupt_kept_session_turn(
     )
     await asyncio.wait_for(executor.turn_started.wait(), timeout=5)
 
-    response = await asyncio.wait_for(adapter._handle_interrupt_event(), timeout=5)
+    response = await asyncio.wait_for(adapter.interrupt_turn(), timeout=5)
     return adapter, executor, run_task, response
 
 
@@ -3991,7 +3993,7 @@ async def test_interrupted_turn_keeps_the_usage_it_reports_as_it_ends(
     )
     ctx = adapter._in_flight["resp_1"]
 
-    assert response.status_code == 204
+    assert response is InterruptOutcome.INTERRUPTED
     await run_task
     assert ctx.provider_usage == _INTERRUPTED_TURN_USAGE
     assert ctx.runtime_connection is executor.runtime_connection
@@ -4009,7 +4011,7 @@ async def test_interrupt_waits_for_kept_session_turn_to_end(stop_outcome: str) -
     """The interrupt returns once the native turn ends, and the next turn reuses its session."""
     adapter, executor, run_task, response = await _interrupt_kept_session_turn(stop_outcome)
 
-    assert response.status_code == 204
+    assert response is InterruptOutcome.INTERRUPTED
     assert executor.turn_unwound
     await run_task
     assert adapter._executor is executor
@@ -4028,7 +4030,7 @@ async def test_interrupted_turn_that_does_not_end_cleanly_detaches_executor(
     )
     adapter, _executor, run_task, response = await _interrupt_kept_session_turn(stop_outcome)
 
-    assert response.status_code == 204
+    assert response is InterruptOutcome.INTERRUPTED
     await run_task
     assert adapter._executor is None
     assert adapter._abandoned_executor_cleanup is not None
@@ -4049,7 +4051,7 @@ async def test_interrupt_closes_kept_session_when_turn_never_stops(
         "never_stops", blocking_close=True
     )
 
-    assert response.status_code == 204
+    assert response is InterruptOutcome.INTERRUPTED
     assert adapter._executor is None
     cleanup = adapter._abandoned_executor_cleanup
     assert cleanup is not None
@@ -4079,7 +4081,7 @@ async def test_interrupt_answers_by_deadline_without_cancelling_slow_native_inte
         "never_stops", blocking_interrupt=True
     )
 
-    assert response.status_code == 204
+    assert response is InterruptOutcome.INTERRUPTED
     assert adapter._executor is None
     cleanup = adapter._abandoned_executor_cleanup
     assert cleanup is not None
@@ -4106,7 +4108,7 @@ async def test_turn_ending_after_unconfirmed_interrupt_detaches_executor(
     )
     adapter, executor, run_task, response = await _interrupt_kept_session_turn("ends_after_close")
 
-    assert response.status_code == 204
+    assert response is InterruptOutcome.INTERRUPTED
     assert adapter._executor is None, (
         "the executor whose native session the interrupt closes must not serve the next turn"
     )
@@ -4150,8 +4152,8 @@ async def test_turn_failing_after_later_unconfirmed_interrupt_reaps_only_its_exe
             adapter.run_turn(CreateResponseRequest(model="test-agent", input="hello"), ctx)
         )
         await asyncio.wait_for(executor.turn_started.wait(), timeout=5)
-        response = await asyncio.wait_for(adapter._handle_interrupt_event(), timeout=5)
-        assert response.status_code == 204
+        response = await asyncio.wait_for(adapter.interrupt_turn(), timeout=5)
+        assert response is InterruptOutcome.INTERRUPTED
         assert adapter._executor is None
         return task
 
@@ -4255,13 +4257,13 @@ async def test_turn_interrupted_before_it_starts_never_reaches_kept_session() ->
     ctx = TurnContext(response_id="resp_1", event_queue=asyncio.Queue(), cancelled=asyncio.Event())
     adapter._in_flight["resp_1"] = ctx
 
-    response = await asyncio.wait_for(adapter._handle_interrupt_event(), timeout=5)
+    response = await asyncio.wait_for(adapter.interrupt_turn(), timeout=5)
     await asyncio.wait_for(
         adapter.run_turn(CreateResponseRequest(model="test-agent", input="hello"), ctx),
         timeout=5,
     )
 
-    assert response.status_code == 204
+    assert response is InterruptOutcome.INTERRUPTED
     assert ctx.cancelled.is_set()
     assert not executor.turn_started.is_set()
     assert adapter._executor is executor
@@ -5031,9 +5033,9 @@ async def test_safety_check_retry_reaches_the_turn_as_a_tool_retry_event() -> No
     adapter bridge as ``response.retry``, then lets Claude retry the call."""
     import claude_agent_sdk as sdk
 
+    from omnigent.acp.http_facade import _sse
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, _ClaudeClientState
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
-    from omnigent.runtime.harnesses._scaffold import _format_sse_event
     from omnigent.server.schemas import RetryEvent
     from omnigent.spec.types import RetryPolicy
 
@@ -5069,7 +5071,7 @@ async def test_safety_check_retry_reaches_the_turn_as_a_tool_retry_event() -> No
     assert event.error.code == "safety_check_unavailable"
     assert "safety check" in event.error.message
     # The web retry indicator keys its safety-check state off this exact frame.
-    frame = _format_sse_event(event).decode()
+    frame = _sse(event).decode()
     header, data_line, *_ = frame.split("\n")
     assert header == "event: response.retry"
     assert json.loads(data_line.removeprefix("data: ")) == {
@@ -5176,14 +5178,7 @@ class _LiveMcpExecutor(Executor):
 
 @contextlib.asynccontextmanager
 async def _live_mcp_client(adapter: Any) -> AsyncIterator[httpx.AsyncClient]:
-    app = adapter.build()
-    app.state.conversation_id = "conv_live_mcp"
-    app.state.harness_auth_token = "spawn-token"
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://harness",
-        headers={"Authorization": "Bearer spawn-token"},
-    ) as client:
+    async with harness_client(adapter, "conv_live_mcp") as (client, _):
         yield client
 
 
@@ -5221,8 +5216,6 @@ async def test_live_mcp_routes_reach_only_an_executor_that_reports_them() -> Non
         for body in ({}, {"name": " "}, ["docs"]):
             assert (await client.post(reconnect_path, json=body)).status_code == 400
         assert (await client.get("/v1/sessions/conv_other/mcp-status")).status_code == 404
-        unauthenticated = await client.get(status_path, headers={"Authorization": "Bearer wrong"})
-        assert unauthenticated.status_code == 401
 
     # The harness's refusal comes back with the connections as they stand; other
     # failures keep their text out of the answer.

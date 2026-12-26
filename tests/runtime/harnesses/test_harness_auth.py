@@ -1,65 +1,55 @@
-"""S1: the harness ``/v1`` control channel is gated by a per-spawn bearer token.
+"""S1: a harness takes a client only with its per-spawn token, where one is set.
 
 On Windows the harness IPC is a loopback-TCP listener reachable by any local
 process (POSIX uses a uid-isolated Unix socket), so ``process_manager`` mints a
-per-spawn token, ships it to the harness via its private env, and presents it on
-every request. The scaffold rejects ``/v1`` requests whose bearer token does not
-match. The gate is keyed on ``app.state.harness_auth_token`` so it is inert when
-no token is configured (POSIX, or an app built directly in a test) — see
-``omnigent/runtime/harnesses/_scaffold.py``.
-
-This test builds the scaffold app directly (no ``/tmp`` socket manager), so it
-runs on every platform.
+per-spawn token, ships it to the harness via its private env, and presents it in
+``initialize``. A harness with a token answers nothing until a client has presented it.
 """
 
 from __future__ import annotations
 
-from starlette.testclient import TestClient
+import asyncio
+import json
 
+import pytest
+
+from tests._helpers.acp import harness_client, stream_pair
 from tests.runtime.harnesses._test_scaffold_harnesses import _EchoHarness
 
 _URL = "/v1/sessions/conv_x/events"
-_BODY = {"type": "interrupt"}  # simplest inbound event; needs no in-flight turn
+_BODY = {"type": "message", "role": "user", "model": "m", "content": "hi"}
 
 
-def _build_app() -> object:
-    app = _EchoHarness().build()
-    app.state.conversation_id = "conv_x"
-    return app
+@pytest.mark.parametrize(
+    ("required", "presented", "status"),
+    [
+        (None, None, 200),
+        (None, "anything", 200),
+        ("s3cret-token", "s3cret-token", 200),
+        ("s3cret-token", "nope", 401),
+        ("s3cret-token", "", 401),
+        ("s3cret-token", "s3cret-token ", 401),
+    ],
+)
+async def test_a_turn_needs_the_token(
+    required: str | None, presented: str | None, status: int
+) -> None:
+    async with harness_client(
+        _EchoHarness(), "conv_x", auth_token=required, client_token=presented
+    ) as (client, _):
+        assert (await client.post(_URL, json=_BODY)).status_code == status
+        assert (await client.get("/health")).status_code == status
 
 
-def test_v1_is_inert_without_a_configured_token() -> None:
-    """No token on app.state (POSIX / direct embedder) -> /v1 is not gated."""
-    app = _build_app()
-    with TestClient(app) as client:
-        # Reaches the handler (404: interrupt with no in-flight turn), not 401.
-        assert client.post(_URL, json=_BODY).status_code != 401
-
-
-def test_v1_requires_the_bearer_token_when_configured() -> None:
-    """Token on app.state (Windows) -> /v1 demands a matching bearer token."""
-    app = _build_app()
-    app.state.harness_auth_token = "s3cret-token"
-    with TestClient(app) as client:
-        # Missing and wrong tokens are rejected before any turn logic runs.
-        assert client.post(_URL, json=_BODY).status_code == 401
-        assert (
-            client.post(_URL, json=_BODY, headers={"Authorization": "Bearer nope"}).status_code
-            == 401
-        )
-        # A bad scheme is rejected too.
-        assert (
-            client.post(_URL, json=_BODY, headers={"Authorization": "s3cret-token"}).status_code
-            == 401
-        )
-        # The correct token passes the gate (404 from the handler, not 401).
-        ok = client.post(_URL, json=_BODY, headers={"Authorization": "Bearer s3cret-token"})
-        assert ok.status_code != 401
-
-
-def test_health_probe_is_never_gated() -> None:
-    """``GET /health`` stays open for liveness even when a token is configured."""
-    app = _build_app()
-    app.state.harness_auth_token = "s3cret-token"
-    with TestClient(app) as client:
-        assert client.get("/health").status_code == 200
+async def test_without_initialize_nothing_is_answered() -> None:
+    """Skipping the handshake does not skip the token."""
+    (reader, writer), agent = await stream_pair()
+    served = _EchoHarness().acp_agent("conv_x", name="echo", auth_token="s3cret-token")
+    serving = asyncio.create_task(served.serve(*agent))
+    for number, method in enumerate(("session/new", "session/prompt", "_ai.omnigent/mcp/status")):
+        request = {"jsonrpc": "2.0", "id": number, "method": method, "params": {"cwd": "/"}}
+        writer.write(json.dumps(request).encode() + b"\n")
+        answer = json.loads(await asyncio.wait_for(reader.readline(), 5))
+        assert answer["error"]["code"] == -32600
+    writer.close()
+    await asyncio.wait_for(serving, 5)

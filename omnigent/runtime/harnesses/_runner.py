@@ -5,45 +5,45 @@ Invoked by :class:`omnigent.runtime.harnesses.process_manager.HarnessProcessMana
 with four required arguments (plus one optional):
 
 - ``--harness <name>``: human-readable harness name, e.g.
-  ``"claude-sdk"``. Stashed on ``app.state.harness`` for
-  introspection / logging; not used for module resolution.
+  ``"claude-sdk"``. Reported to the client as the agent's name;
+  not used for module resolution.
 - ``--module <python_path>``: importable module that exports
-  ``create_app() -> FastAPI``. The parent looks this up from
+  ``create_app() -> HarnessApp``. The parent looks this up from
   :data:`omnigent.runtime.harnesses._HARNESS_MODULES` before
   spawning, so the registry stays the single source of truth in
   the parent process (necessary because subprocesses don't
   inherit registry mutations from their parent's runtime).
 - ``--socket <path>``: absolute Unix socket path the process binds.
-  AP's per-conversation HTTP client points at the same path via
-  :class:`httpx.AsyncHTTPTransport(uds=...)`.
+  The runner's per-conversation ACP client connects to the same path.
 - ``--conversation-id <id>``: the conversation this process serves.
-  Stashed on ``app.state.conversation_id`` so the harness can scope
-  its in-memory state per §Harness in-memory state in the design
-  doc. Omnigent allocates the id; the runner does NOT parse it from the
-  socket path (the socket layout is a process-manager
-  implementation detail, not a stable contract).
+  It is the id of the process's one ACP session. Omnigent
+  allocates the id; the runner does NOT parse it from the socket path
+  (the socket layout is a process-manager implementation detail, not a
+  stable contract).
 - ``--parent-pid <pid>`` (optional): PID of the spawning process.
   When supplied, a daemon thread checks that this process is still
   parented by that PID and polls ``os.kill(pid, 0)`` every second.
   It sends ``SIGTERM`` to this process when the parent disappears
   or the OS reparents the runner.
 
+The process speaks ACP v2 on every connection it accepts (one JSON-RPC
+message per line), see ``designs/ACP_V2.md``.
+
 The runner is intentionally minimal — configure logging, import,
-factory call, state stash, uvicorn launch. All harness-specific
+factory call, serve. All harness-specific
 behavior lives in the per-harness ``create_app()`` factory.
 
 Logging is configured here rather than per harness so every harness
 child's logs land in a file an operator can read (see
 :func:`_configure_logging`); a child with no handler falls back to
 ``logging.lastResort``, which drops everything below WARNING.
-
-See ``designs/SERVER_HARNESS_CONTRACT.md`` §Required harness
-package shape and §Process management.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
 import gc
 import importlib
 import os
@@ -51,34 +51,19 @@ import signal
 import sys
 import threading
 import time
-from types import FrameType
-from typing import cast
-
-import uvicorn
-from fastapi import FastAPI
+from collections.abc import Coroutine
+from typing import TYPE_CHECKING, Any
 
 from omnigent._platform import IS_WINDOWS
 from omnigent.inner import _proc
 from omnigent.process_logging import env_truthy
 from omnigent.runner._zygote import ZYGOTE_HARNESS_FORKED_ENV_VAR
 
-# uvicorn log level for harness subprocesses. ``"warning"`` keeps
-# the per-process noise low (AP and the harness wrap both emit
-# their own structured logs); set to ``"info"`` if you need to
-# debug the request/response flow at the HTTP layer.
-_UVICORN_LOG_LEVEL = "warning"
+if TYPE_CHECKING:
+    from omnigent.runtime.harnesses._scaffold import HarnessApp
 
-# Hard ceiling on uvicorn's graceful-shutdown phase. After SIGTERM,
-# uvicorn waits at most this many seconds for active connections
-# (SSE streams) to close before forcing exit. Without this, a
-# stuck streaming response blocks the process forever — the root
-# cause of SIGTERM-resistant orphaned runners.
+# How long the harness may take to close its connections once it has shut down.
 _GRACEFUL_SHUTDOWN_TIMEOUT_S = float(os.environ.get("OMNIGENT_HARNESS_SHUTDOWN_TIMEOUT_S", "5"))
-
-# Idle keep-alive lifetime for the runner's connection. It must outlast the
-# runner client's 5 s idle expiry, or a request sent right at 5 s reuses a
-# connection the harness is closing ("Server disconnected without sending a response").
-_KEEP_ALIVE_TIMEOUT_S = 75
 
 # Interval between parent-PID liveness probes in the watchdog
 # thread. 1 s is responsive enough (parent crash → runner exit
@@ -86,8 +71,8 @@ _KEEP_ALIVE_TIMEOUT_S = 75
 # ``kill(pid, 0)`` path.
 _PARENT_POLL_INTERVAL_S = 1.0
 
-# Extra safety net for shutdown paths that hang outside uvicorn's
-# request-drain timeout (for example, a wedged lifespan hook). Once
+# Safety net for shutdown paths that hang (for example, a wedged
+# shutdown hook). Once
 # the runner receives SIGTERM/SIGINT or decides it should exit because
 # its parent disappeared, it hard-exits if the process is still alive
 # after this deadline.
@@ -126,22 +111,16 @@ def _set_pdeathsig() -> None:
         pass
 
 
-def _load_harness_app(harness: str, module_path: str, conversation_id: str) -> FastAPI:
+def _load_harness_app(module_path: str) -> HarnessApp:
     """
-    Import the harness module and instantiate its app.
+    Import the harness module and instantiate its harness.
 
-    :param harness: Human-readable harness name, e.g.
-        ``"claude-sdk"``. Stashed on ``app.state.harness`` for
-        introspection.
     :param module_path: Fully-qualified Python module to import,
         e.g. ``"omnigent.inner.claude_sdk_harness"``. Must
-        export ``create_app() -> FastAPI``.
-    :param conversation_id: AP-allocated conversation identifier
-        for the subprocess to scope its in-memory state by, e.g.
-        ``"conv_abc123"``. Stashed on ``app.state.conversation_id``.
-    :returns: The harness's :class:`FastAPI` app, ready to serve.
+        export ``create_app() -> HarnessApp``.
+    :returns: The harness, ready to serve.
     :raises SystemExit: If the module fails to import or doesn't
-        export ``create_app``. Both are operator-fixable
+        export such a ``create_app``. These are operator-fixable
         misconfigurations; fail loud with a non-zero exit so the
         parent process surfaces the error immediately rather than
         waiting for a connection failure.
@@ -160,37 +139,29 @@ def _load_harness_app(harness: str, module_path: str, conversation_id: str) -> F
     create_app = getattr(module, "create_app", None)
     if create_app is None:
         print(
-            f"runner: harness module {module_path!r} does not export create_app() -> FastAPI",
+            f"runner: harness module {module_path!r} does not export create_app() -> HarnessApp",
             file=sys.stderr,
         )
         raise SystemExit(2)
 
-    app: FastAPI = create_app()
-    # Stash on app.state so individual route handlers can read the
-    # conversation id without re-parsing CLI args. Layer 1 / 2 / 3
-    # state containers (per §Harness in-memory state) key off this.
-    app.state.conversation_id = conversation_id
-    app.state.harness = harness
-    # S1 (security): the per-spawn bearer token the parent (process_manager)
-    # presents on every ``/v1`` request, delivered via the private spawn env
-    # (``OMNIGENT_HARNESS_AUTH_TOKEN``); the scaffold's auth check compares
-    # against it. Set only on Windows (where the IPC is a loopback-TCP listener);
-    # ``None`` on POSIX (uid-isolated UDS) and when the app is built outside the
-    # runner (e.g. unit tests calling create_app() directly), which both leave
-    # the gate inert.
-    app.state.harness_auth_token = os.environ.get("OMNIGENT_HARNESS_AUTH_TOKEN")
-    return app
+    app = create_app()
+    if not hasattr(app, "acp_agent"):
+        print(
+            f"runner: create_app() of harness module {module_path!r} must return a "
+            f"HarnessApp, not {type(app).__name__}",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    harness: HarnessApp = app
+    return harness
 
 
 def _arm_hard_exit(reason: str, sig: int = signal.SIGTERM) -> None:
     """
     Start an idempotent hard-exit timer for wedged shutdown.
 
-    Uvicorn bounds active request drain via
-    ``timeout_graceful_shutdown``, but it still awaits ASGI lifespan
-    shutdown without a separate timeout. A wedged harness
-    ``on_shutdown`` hook or inner executor close could therefore keep
-    a SIGTERM'ed runner alive forever. This timer is the final
+    A wedged harness ``on_shutdown`` hook or inner executor close could
+    keep a SIGTERM'ed runner alive forever. This timer is the final
     backstop for the orphaned-runner failure mode: after the normal graceful path has had a
     short chance to finish, force the process down.
 
@@ -218,9 +189,9 @@ def _arm_hard_exit(reason: str, sig: int = signal.SIGTERM) -> None:
 
 def _request_shutdown_with_hard_exit(reason: str) -> None:
     """
-    Ask uvicorn to shut down, then force-exit if cleanup wedges.
+    Ask this process to shut down, then force-exit if cleanup wedges.
 
-    ``SIGTERM`` lets uvicorn run its normal graceful shutdown path.
+    ``SIGTERM`` runs the normal graceful shutdown path.
     The timer is deliberately process-local and uses ``os._exit`` as
     a last resort because the failure mode is exactly a
     runner that remains alive after graceful shutdown stalls.
@@ -240,7 +211,7 @@ def _start_parent_watchdog(parent_pid: int) -> threading.Thread:
     original PID is still present as a zombie or has been reused. It
     also probes ``os.kill(parent_pid, 0)`` for platforms/situations
     where reparenting is not yet visible. On parent loss, it sends
-    this process ``SIGTERM`` to trigger uvicorn's graceful-shutdown
+    this process ``SIGTERM`` to trigger the graceful-shutdown
     path and arms a hard-exit timer in case cleanup wedges.
 
     :param parent_pid: OS process id of the spawning parent,
@@ -296,13 +267,83 @@ def _start_parent_watchdog(parent_pid: int) -> threading.Thread:
     return t
 
 
-class _HardExitServer(uvicorn.Server):
-    """Uvicorn server that arms a hard-exit backstop on signals."""
+def _bind_address(bind: str) -> tuple[str, int]:
+    """The host and port of a ``--bind`` value; an IPv6 host may be in brackets."""
+    host, _, port = bind.rpartition(":")
+    return host.strip("[]"), int(port)
 
-    def handle_exit(self, sig: int, frame: FrameType | None) -> None:
-        """Handle SIGTERM/SIGINT and ensure shutdown cannot hang forever."""
+
+async def _serve(
+    app: HarnessApp,
+    *,
+    name: str,
+    conversation_id: str,
+    socket_path: str | None,
+    bind: str | None,
+) -> int:
+    """Serve *app* over ACP v2 until a signal asks this process to stop.
+
+    :returns: The signal that did.
+    """
+    agent = app.acp_agent(
+        conversation_id,
+        name=name,
+        # S1 (security): the per-spawn token the parent (process_manager) presents in
+        # ``initialize``, delivered via the private spawn env. Set only on Windows, where
+        # the IPC is a loopback-TCP listener; POSIX has a uid-isolated UDS.
+        auth_token=os.environ.get("OMNIGENT_HARNESS_AUTH_TOKEN"),
+    )
+    stopped: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
+    def stop(sig: int) -> None:
         _arm_hard_exit(f"signal {sig}", sig)
-        super().handle_exit(sig, frame)
+        if not stopped.done():
+            stopped.set_result(sig)
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop, sig)
+        except NotImplementedError:  # Windows
+            signal.signal(sig, lambda received, _: loop.call_soon_threadsafe(stop, received))
+
+    connections: set[asyncio.Task[None]] = set()
+
+    async def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        connections.add(task)
+        try:
+            await agent.serve(reader, writer)
+        finally:
+            connections.discard(task)
+
+    if socket_path:
+        server = await asyncio.start_unix_server(accept, path=socket_path)
+    elif bind:
+        server = await asyncio.start_server(accept, *_bind_address(bind))
+    else:
+        sys.exit("runner: exactly one of --socket or --bind is required")
+    received = await stopped
+    server.close()
+    await app.shutdown()
+    for connection in list(connections):
+        connection.cancel()
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(_GRACEFUL_SHUTDOWN_TIMEOUT_S):
+            await asyncio.gather(*connections, return_exceptions=True)
+    return received
+
+
+def _run(main: Coroutine[Any, Any, int]) -> int:
+    """Run *main* on uvloop where it is installed."""
+    loop_factory = None
+    with contextlib.suppress(ImportError):
+        import uvloop
+
+        loop_factory = uvloop.new_event_loop
+    with asyncio.Runner(loop_factory=loop_factory) as runner:
+        return runner.run(main)
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -367,43 +408,6 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _create_uvicorn_config(
-    app: FastAPI,
-    socket_path: str | None,
-    bind: str | None,
-) -> uvicorn.Config:
-    """Build the Uvicorn config for the allocated runner endpoint.
-
-    Uses a Unix socket on POSIX or loopback TCP on Windows, keeps
-    per-process logging quiet, and bounds graceful connection draining.
-    """
-    # Uvicorn accepts fractional seconds despite its integer annotation.
-    graceful_timeout = cast("int", _GRACEFUL_SHUTDOWN_TIMEOUT_S)
-    if socket_path:
-        return uvicorn.Config(
-            app,
-            uds=socket_path,
-            log_level=_UVICORN_LOG_LEVEL,
-            log_config=None,
-            timeout_graceful_shutdown=graceful_timeout,
-            timeout_keep_alive=_KEEP_ALIVE_TIMEOUT_S,
-        )
-    if bind:
-        host, _, port = bind.rpartition(":")
-        if host.startswith("[") and host.endswith("]"):
-            host = host[1:-1]
-        return uvicorn.Config(
-            app,
-            host=host,
-            port=int(port),
-            log_level=_UVICORN_LOG_LEVEL,
-            log_config=None,
-            timeout_graceful_shutdown=graceful_timeout,
-            timeout_keep_alive=_KEEP_ALIVE_TIMEOUT_S,
-        )
-    sys.exit("runner: exactly one of --socket or --bind is required")
-
-
 def _configure_logging(harness: str, conversation_id: str) -> None:
     """Point this harness child's logs at a file an operator can read.
 
@@ -429,7 +433,7 @@ def _configure_logging(harness: str, conversation_id: str) -> None:
         configure_process_logging(
             "harness",
             log_path=log_path,
-            logger_names=("omnigent", "uvicorn"),
+            logger_names=("omnigent",),
         )
     except Exception as exc:
         # Never fatal, but never silent either: without this line a failure here
@@ -466,7 +470,7 @@ def main(argv: list[str] | None = None) -> None:
     except Exception:
         pass  # tracing init failed; continue without tracing
 
-    app = _load_harness_app(args.harness, args.module, args.conversation_id)
+    app = _load_harness_app(args.module)
     if args.parent_pid is not None:
         # Skip PR_SET_PDEATHSIG for a zygote-forked harness: it binds death to
         # the OS parent (the zygote), not the runner, so it would fire only when
@@ -475,7 +479,6 @@ def main(argv: list[str] | None = None) -> None:
         if not env_truthy(os.environ.get(ZYGOTE_HARNESS_FORKED_ENV_VAR)):
             _set_pdeathsig()
         _start_parent_watchdog(args.parent_pid)
-    config = _create_uvicorn_config(app, args.socket, args.bind)
     # Move the now-static import graph out of GC's tracked set, so a full
     # collection mid-session no longer walks it (a ~50 ms pause on a warm turn).
     # The executor's lazily imported SDK is frozen after the first turn.
@@ -483,7 +486,15 @@ def main(argv: list[str] | None = None) -> None:
     from omnigent.runtime.harnesses._scaffold import arm_gc_freeze_after_first_turn
 
     arm_gc_freeze_after_first_turn()
-    _HardExitServer(config).run()
+    _run(
+        _serve(
+            app,
+            name=args.harness,
+            conversation_id=args.conversation_id,
+            socket_path=args.socket,
+            bind=args.bind,
+        )
+    )
 
 
 if __name__ == "__main__":

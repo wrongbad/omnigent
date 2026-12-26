@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -14,6 +14,7 @@ import httpx
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from omnigent.acp.http_events import ApprovalEvent
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import _globals, pending_elicitations, session_stream
@@ -95,7 +96,7 @@ async def question_family(
     db_uri: str,
     source: str,
     *,
-    child_app: FastAPI | None = None,
+    answer_child: Callable[[ApprovalEvent], None] | None = None,
     delivery_gate: asyncio.Event | None = None,
     answer_statuses: list[int] | None = None,
     answer_gate: asyncio.Event | None = None,
@@ -159,13 +160,6 @@ async def question_family(
     child_questions.start_child_question_registrations()
     owned_observer = child_questions.child_question_observer()
     previous_observer = pending_elicitations.set_elicitation_observer(owned_observer)
-    child_client = (
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=child_app), base_url="http://example.com"
-        )
-        if child_app
-        else None
-    )
 
     async def runner_peer(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
@@ -201,13 +195,10 @@ async def question_family(
         status = answer_statuses.pop(0) if answer_statuses else 200
         if status != 200:
             return httpx.Response(status)
-        if child_client is not None:
-            response = await child_client.post(
-                request.url.path, json={"type": "approval", **payload["data"]}
-            )
+        if answer_child is not None:
+            answer_child(ApprovalEvent.model_validate({"type": "approval", **payload["data"]}))
             if answer_ack_gate is not None and len(answer_deliveries) == 1:
                 await answer_ack_gate.wait()
-            return response
         return httpx.Response(204)
 
     async with httpx.AsyncClient(
@@ -256,5 +247,3 @@ async def question_family(
                 )
                 child_questions._question_observations = saved_observations
                 reset_for_tests()
-                if child_client:
-                    await child_client.aclose()

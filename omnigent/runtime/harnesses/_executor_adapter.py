@@ -22,8 +22,6 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any
 
-from fastapi import Response
-
 from omnigent.acp.permissions import permission_card
 from omnigent.debug_logging import phase_scope
 from omnigent.errors import ElicitationDeclinedError, ErrorPhase
@@ -731,14 +729,14 @@ class ExecutorAdapter(HarnessApp):
             )
             return False
 
-    async def _handle_interrupt_event(self) -> Response:
+    async def interrupt_turn(self) -> InterruptOutcome | None:
         """Cancel the turn and stop the inner executor's in-flight generation.
 
-        Extends the base handler to also call ``interrupt_session`` — ensuring the in-flight
+        Extends the base to also call ``interrupt_session`` — ensuring the in-flight
         generation stops even when the run loop is blocked awaiting the first token. When the
         executor keeps its native session, waits for the turn to end so the next turn cannot
         reach a session that is still running; an unconfirmed stop drops the executor at once
-        and reaps it in the background, so the response stays within the runner's deadline.
+        and reaps it in the background, so the answer stays within the runner's deadline.
         """
         executor = self._executor
         if executor is not None and executor.interrupt_requires_confirmation():
@@ -749,23 +747,19 @@ class ExecutorAdapter(HarnessApp):
                 _logger.warning(
                     "inner session %s interrupt failed", self._session_key, exc_info=True
                 )
-                return Response(status_code=503)
-            if outcome is InterruptOutcome.FAILED:
-                return Response(status_code=503)
-            if outcome is InterruptOutcome.ALREADY_FINISHED:
-                return Response(status_code=200)
-            if not self._in_flight:
-                return Response(status_code=204)
-            return await super()._handle_interrupt_event()
+                return InterruptOutcome.FAILED
+            if outcome is not InterruptOutcome.INTERRUPTED:
+                return outcome
+            return await super().interrupt_turn() or InterruptOutcome.INTERRUPTED
 
-        response = await super()._handle_interrupt_event()
-        if executor is None:
-            return response
+        outcome = await super().interrupt_turn()
+        if executor is None or outcome is None:
+            return outcome
         if not executor.resumes_after_interrupt():
             await executor.interrupt_session(self._session_key)
-            return response
+            return outcome
         turn_finished = self._turn_finished
-        # The deadline bounds only this response: cancelling the executor's fallback cleanup
+        # The deadline bounds only this answer: cancelling the executor's fallback cleanup
         # could skip its process kill, so a late interrupt keeps running for the reap.
         interrupt = asyncio.create_task(executor.interrupt_session(self._session_key))
         self._bg_tasks.add(interrupt)
@@ -776,14 +770,14 @@ class ExecutorAdapter(HarnessApp):
                 await turn_finished.wait()
         except Exception:
             if interrupt.done() and turn_finished.is_set():
-                return response
+                return outcome
             _logger.warning(
                 "inner session %s did not confirm the interrupt; dropping it",
                 self._session_key,
                 exc_info=True,
             )
             self._abandon_executor(executor, interrupt)
-        return response
+        return outcome
 
     async def _prepare_turn_retry(self) -> bool:
         """Wait for confirmed teardown without cancelling the background reap."""

@@ -1182,8 +1182,8 @@ async def test_first_message_does_not_reintroduce_retired_prelaunch_override(
 ) -> None:
     """An ordinary queued message keeps the working fallback even with an old snapshot."""
     from omnigent._wrapper_labels import CODEX_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_KEY
+    from omnigent.acp.http_events import MessageEvent
     from omnigent.entities.conversation import Conversation
-    from omnigent.runtime.harnesses._scaffold import MessageEvent
     from omnigent.server.routes._sessions.orchestration import _build_native_terminal_message_event
     from omnigent.server.schemas import SessionEventInput
 

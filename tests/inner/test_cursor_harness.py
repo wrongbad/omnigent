@@ -1,6 +1,6 @@
 """Tests for the ``harness: cursor`` wrap shape.
 
-Verifies the registry entry (+ ``cursor`` alias), FastAPI routes, and
+Verifies the registry entry (+ ``cursor`` alias), served app, and
 env-var-driven lazy executor construction. The inner ``CursorExecutor.__init__``
 is mocked so the test runs without a ``cursor-agent`` binary.
 """
@@ -15,19 +15,18 @@ from unittest.mock import patch
 import pytest
 
 from omnigent.inner import cursor_harness
-from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.harnesses import _HARNESS_MODULES
+from tests._helpers.acp import harness_client
 
 
 def test_harness_module_registered_in_module_registry() -> None:
     assert _HARNESS_MODULES.get("cursor") == "omnigent.inner.cursor_harness"
 
 
-def test_create_app_returns_fastapi_with_required_routes() -> None:
-    app = cursor_harness.create_app()
-    paths = {route.path for route in iter_effective_routes(app.routes)}
-    assert "/health" in paths
-    assert "/v1/sessions/{conversation_id}/events" in paths
+async def test_create_app_serves_the_harness() -> None:
+    """``create_app()`` builds without the vendor CLI or SDK, and answers over ACP."""
+    async with harness_client(cursor_harness.create_app()) as (client, _):
+        assert (await client.get("/health")).status_code == 200
 
 
 def test_executor_factory_reads_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:

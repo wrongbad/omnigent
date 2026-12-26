@@ -2,7 +2,7 @@
 Tests for the ``harness: codex`` wrap shape.
 
 Mirror of ``tests/inner/test_claude_sdk_harness.py`` — verifies
-the wrap module has the same shape (registry entry, FastAPI app
+the wrap module has the same shape (registry entry, served app
 routes, env-var-driven lazy executor construction). Does NOT
 exercise the real Codex CLI; the inner ``CodexExecutor.__init__``
 is mocked so the test passes without a ``codex`` binary on PATH.
@@ -23,8 +23,8 @@ import pytest
 
 from omnigent.inner import codex_harness
 from omnigent.inner.model_signer import SignerLaunchConfig
-from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.harnesses import _HARNESS_MODULES
+from tests._helpers.acp import harness_client
 
 
 def test_harness_module_registered_in_module_registry() -> None:
@@ -36,24 +36,10 @@ def test_harness_module_registered_in_module_registry() -> None:
     assert _HARNESS_MODULES.get("codex") == "omnigent.inner.codex_harness"
 
 
-def test_create_app_returns_fastapi_with_required_routes() -> None:
-    """``create_app()`` returns a FastAPI app exposing the harness API.
-
-    Verifies the wrap successfully:
-    - Imports the executor adapter + Codex executor.
-    - Builds the FastAPI app via ExecutorAdapter.build().
-    - Mounts the standard harness routes.
-
-    The actual CodexExecutor is constructed lazily on the first
-    turn (not at app build time), so this test passes without a
-    real ``codex`` CLI on PATH.
-    """
-    app = codex_harness.create_app()
-    paths = {route.path for route in iter_effective_routes(app.routes)}
-    # Session-keyed harness API: liveness probe + single
-    # discriminated-event endpoint per §The Harness API Subset.
-    assert "/health" in paths
-    assert "/v1/sessions/{conversation_id}/events" in paths
+async def test_create_app_serves_the_harness() -> None:
+    """``create_app()`` builds without the vendor CLI or SDK, and answers over ACP."""
+    async with harness_client(codex_harness.create_app()) as (client, _):
+        assert (await client.get("/health")).status_code == 200
 
 
 @pytest.mark.parametrize("brokered_gateway", [False, True])

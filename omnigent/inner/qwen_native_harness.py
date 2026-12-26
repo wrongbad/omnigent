@@ -20,11 +20,10 @@ TOOL_CALL policy is the documented follow-up; see ``docs/QWEN_NATIVE_DESIGN.md``
 
 from __future__ import annotations
 
-from fastapi import FastAPI
-
 from omnigent.inner.executor import Executor
 from omnigent.inner.qwen_native_executor import QwenNativeExecutor
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 
 def _build_qwen_native_executor() -> Executor:
@@ -32,7 +31,6 @@ def _build_qwen_native_executor() -> Executor:
     return QwenNativeExecutor()
 
 
-def create_app() -> FastAPI:
-    """Build the qwen-native harness's FastAPI app (required entry point)."""
-    adapter = ExecutorAdapter(executor_factory=_build_qwen_native_executor)
-    return adapter.build()
+def create_app() -> HarnessApp:
+    """Build the qwen-native harness (required entry point)."""
+    return ExecutorAdapter(executor_factory=_build_qwen_native_executor)

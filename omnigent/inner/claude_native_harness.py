@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI
-
 from omnigent.inner.claude_native_executor import ClaudeNativeExecutor
 from omnigent.inner.executor import Executor
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 
 def _build_claude_native_executor() -> Executor:
@@ -19,12 +18,10 @@ def _build_claude_native_executor() -> Executor:
     return ClaudeNativeExecutor()
 
 
-def create_app() -> FastAPI:
+def create_app() -> HarnessApp:
     """
-    Build the ``claude-native`` harness FastAPI app.
+    Build the ``claude-native`` harness.
 
-    :returns: The FastAPI app from :class:`ExecutorAdapter`'s
-        :meth:`build` method.
+    :returns: The :class:`ExecutorAdapter` that drives the executor.
     """
-    adapter = ExecutorAdapter(executor_factory=_build_claude_native_executor)
-    return adapter.build()
+    return ExecutorAdapter(executor_factory=_build_claude_native_executor)

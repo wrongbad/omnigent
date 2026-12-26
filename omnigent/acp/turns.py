@@ -22,6 +22,7 @@ from pydantic import ValidationError
 from omnigent.acp import extension as ext
 from omnigent.acp import protocol as acp
 from omnigent.acp.connection import ConnectionClosed, JsonObject
+from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.server.schemas import (
     CancelledEvent,
     CompactionCompletedEvent,
@@ -50,7 +51,7 @@ from omnigent.server.schemas import (
 class HarnessCompletedEvent(CompletedEvent):
     """``response.completed`` with the delivery receipts only the runner reads."""
 
-    native_acceptance: dict[str, Any] | None = None
+    native_acceptance: NativeTurnAcceptance | None = None
     framework_context_injected: bool | None = None
     framework_context_ids: list[str] | None = None
 
@@ -131,12 +132,12 @@ class Turn:
             )
         else:
             self._end(
-                HarnessCompletedEvent(
-                    type="response.completed",
-                    response=self._response("completed", usage=usage),
-                    native_acceptance=details.get("native_acceptance"),
-                    framework_context_injected=details.get("framework_context_injected"),
-                    framework_context_ids=details.get("framework_context_ids"),
+                HarnessCompletedEvent.model_validate(
+                    {
+                        **details,
+                        "type": "response.completed",
+                        "response": self._response("completed", usage=usage),
+                    }
                 )
             )
 
@@ -316,20 +317,24 @@ class Transcript:
         call_id = str(update.get("toolCallId"))
         if call.ended:
             return []
+        final = call.fields.get("status") in acp.FINAL_TOOL_STATUSES
         events: list[HarnessStreamEvent] = []
-        if call.shown != (call.name, call.arguments_json()):
+        if not final and call.shown != (call.name, call.arguments_json()):
             events.append(self._function_call(call_id, call, "in_progress", response_id))
-        if call.fields.get("status") in acp.FINAL_TOOL_STATUSES:
+        if final:
             call.ended = True
             events.append(self._function_call(call_id, call, "completed", response_id))
+            details = acp.meta_value(update, ext.META_TOOL)
+            details = details if isinstance(details, dict) else {}
+            if details.get("hasOutput") is False:
+                return events
             item: JsonObject = {
                 "id": f"fco_{uuid.uuid4().hex[:12]}",
                 "type": "function_call_output",
                 "call_id": call_id,
                 "output": self._output(call.fields),
             }
-            details = acp.meta_value(update, ext.META_TOOL)
-            if isinstance(details, dict) and "outputArguments" in details:
+            if "outputArguments" in details:
                 item["arguments"] = details["outputArguments"]
             events.append(OutputItemDoneEvent(type="response.output_item.done", item=item))
         return events

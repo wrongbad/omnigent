@@ -27,6 +27,7 @@ from omnigent.inner.executor import (
     TurnComplete,
 )
 from omnigent.inner.goose_executor import GooseExecutor
+from tests._helpers.acp import harness_client
 
 
 @pytest.mark.parametrize("context", [None, "invalid", '{"pipeline":"repro-agent","run_id":"123"}'])
@@ -1537,12 +1538,12 @@ def test_build_goose_executor_defaults(monkeypatch) -> None:
     assert ex._builtins == ("developer",)
 
 
-def test_create_app_returns_fastapi() -> None:
-    from fastapi import FastAPI
+async def test_create_app_serves_the_harness() -> None:
+    """``create_app()`` builds without the vendor CLI, and answers over ACP."""
+    from omnigent.inner.goose_harness import create_app
 
-    from omnigent.inner import goose_harness
-
-    assert isinstance(goose_harness.create_app(), FastAPI)
+    async with harness_client(create_app()) as (client, _):
+        assert (await client.get("/health")).status_code == 200
 
 
 @pytest.mark.parametrize("input_item_id", ["msg_current", None])

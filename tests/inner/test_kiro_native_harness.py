@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI
-
 from omnigent.runtime.harnesses import _HARNESS_MODULES
+from tests._helpers.acp import harness_client
 
 
 def test_kiro_native_harness_module_is_registered() -> None:
@@ -12,8 +11,9 @@ def test_kiro_native_harness_module_is_registered() -> None:
     assert _HARNESS_MODULES["kiro-native"] == "omnigent.inner.kiro_native_harness"
 
 
-def test_kiro_native_harness_create_app_imports() -> None:
-    """The harness module exports the required FastAPI app factory."""
+async def test_create_app_serves_the_harness() -> None:
+    """``create_app()`` builds without the vendor CLI, and answers over ACP."""
     from omnigent.inner.kiro_native_harness import create_app
 
-    assert isinstance(create_app(), FastAPI)
+    async with harness_client(create_app()) as (client, _):
+        assert (await client.get("/health")).status_code == 200

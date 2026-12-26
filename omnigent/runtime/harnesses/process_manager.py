@@ -38,6 +38,8 @@ from typing import Any
 import httpx
 
 from omnigent._platform import IS_WINDOWS
+from omnigent.acp.client import AcpClient
+from omnigent.acp.http_facade import AcpHarnessTransport
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.debug_logging import debug_event
 from omnigent.harness_aliases import canonicalize_harness
@@ -183,13 +185,13 @@ def _resolve_harness_idle_timeout_s() -> float:
 
 # Grace period between SIGTERM and SIGKILL when releasing a
 # subprocess. Long enough for a well-behaved harness to flush
-# in-flight responses + close the FastAPI app cleanly; short
+# in-flight responses + close the executor cleanly; short
 # enough that a wedged subprocess doesn't block Omnigent shutdown.
 _RELEASE_GRACE_S = 5.0
 
 # Timeout for the per-conversation socket file to appear after
-# uvicorn boots inside the runner. Cold-start of an external SDK
-# (Claude Code, Codex, etc.) plus uvicorn is typically 1–3s; the
+# the harness process boots. Cold-start of an external SDK
+# (Claude Code, Codex, etc.) is typically 1–3s; the
 # generous cap catches genuinely-stuck spawns without waiting
 # forever.
 _SPAWN_READY_TIMEOUT_S = 30.0
@@ -312,7 +314,7 @@ async def _wait_for_bind(
     Poll until the runner subprocess is accepting connections.
 
     Probes ``connect()`` rather than just existence to close the
-    bind/listen gap: uvicorn's ``bind()`` readies the endpoint
+    bind/listen gap: the server's ``bind()`` readies the endpoint
     before ``listen()`` wires the accept loop, so a caller racing
     that window hits ``ECONNREFUSED``. Works for both the UDS
     (POSIX) and TCP-loopback (Windows) endpoints.
@@ -442,21 +444,11 @@ class _HarnessEndpoint:
         assert self.host is not None and self.port is not None
         return ["--bind", format_host_port(self.host, self.port)]
 
-    def make_transport(self) -> httpx.AsyncBaseTransport:
-        """An httpx transport routed at this endpoint."""
+    async def open_streams(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Connect to the harness at this endpoint."""
         if self.socket_path is not None:
-            return httpx.AsyncHTTPTransport(uds=str(self.socket_path))
-        return httpx.AsyncHTTPTransport()
-
-    @property
-    def base_url(self) -> str:
-        """The httpx base URL. Under UDS the host is cosmetic; under TCP it routes."""
-        if self.socket_path is not None:
-            return "http://harness.local"
-        from omnigent.util.server_url import format_host_port
-
-        assert self.host is not None and self.port is not None
-        return f"http://{format_host_port(self.host, self.port)}"
+            return await asyncio.open_unix_connection(str(self.socket_path))
+        return await asyncio.open_connection(self.host, self.port)
 
     async def can_connect(self) -> bool:
         """Whether the runner is accepting connections at this endpoint yet."""
@@ -528,6 +520,12 @@ class _SubprocessEntry:
         self.claude_sdk_preapproved = claude_sdk_preapproved
         self.permission_identity = permission_identity
         self.last_used_at: float = 0.0
+
+    @property
+    def has_background_work(self) -> bool:
+        """Whether the agent reports work that goes on between turns."""
+        transport = getattr(self.client, "_transport", None)
+        return isinstance(transport, AcpHarnessTransport) and bool(transport.acp.background)
 
 
 def _permission_identity(harness: str, env: Mapping[str, str]) -> tuple[str | None, bool] | None:
@@ -1304,6 +1302,7 @@ class HarnessProcessManager:
                         current is None
                         or current.last_used_at > only_if_idle_cutoff
                         or conversation_id in self._in_flight_response_ids
+                        or current.has_background_work
                     ):
                         _logger.info(
                             "skipping idle reap for conversation %s: entry became "
@@ -1419,7 +1418,7 @@ class HarnessProcessManager:
         endpoint = _HarnessEndpoint.create(self._instance_dir, conversation_id)
         # Defensive: a stale socket file from a previous spawn
         # (released but not cleaned up because of an OS quirk)
-        # would block uvicorn binding. Best-effort delete (UDS only).
+        # would block binding. Best-effort delete (UDS only).
         endpoint.cleanup()
 
         # Always build an explicit env dict (never ``None``): the
@@ -1490,26 +1489,23 @@ class HarnessProcessManager:
                 ),
             )
 
-            # ``base_url`` is required for relative-URL routing; the
-            # actual host portion is irrelevant under uds transport,
-            # but httpx insists on a syntactically-valid URL. The
-            # default httpx read-timeout (5s) is too short for SSE
-            # streams that may pause for tens of seconds during
-            # tool dispatch round-trips (action_required → AP
-            # call_tool → PATCH → resume); use a generous fixed
-            # timeout that still surfaces a genuinely-stuck harness.
+            # The runner calls the harness over HTTP; this transport answers those
+            # calls in process, as an ACP v2 client of the subprocess.
             client = _HarnessHttpClient(
-                transport=endpoint.make_transport(),
-                base_url=endpoint.base_url,
-                # S1 (security): present the per-spawn bearer token (Windows only)
-                # so the harness scaffold accepts this client and rejects any
-                # unauthenticated local peer on the loopback-TCP channel. Empty on
-                # POSIX, where the uid-isolated UDS is the access boundary.
-                headers=({"Authorization": f"Bearer {auth_token}"} if auth_token else {}),
-                # See the comment above the constant for rationale.
-                # Connect/write/pool keep the 5s default so a vanished
-                # harness still surfaces quickly; read=None defers
-                # liveness to the heartbeat path.
+                transport=AcpHarnessTransport(
+                    AcpClient(
+                        endpoint.open_streams,
+                        conversation_id,
+                        # S1 (security): present the per-spawn token (Windows only), so
+                        # the harness accepts this client and rejects any other local peer
+                        # on the loopback-TCP channel.
+                        auth_token=auth_token,
+                    )
+                ),
+                # httpx insists on a URL to resolve relative paths against.
+                base_url="http://harness.local",
+                # read=None: a turn may pause for as long as a tool or a human takes;
+                # heartbeats tell a stuck harness from a quiet one.
                 timeout=httpx.Timeout(5.0, read=None),
             )
             return _SubprocessEntry(
@@ -1651,7 +1647,7 @@ class HarnessProcessManager:
         finally:
             with contextlib.suppress(Exception):
                 close_subprocess_transport(entry.process)
-            # Best-effort socket cleanup. uvicorn's atexit usually
+            # Best-effort socket cleanup. the server's own close usually
             # handles this when SIGTERM lands cleanly, but a
             # hard-killed runner won't. No-op for TCP endpoints.
             with contextlib.suppress(Exception):
@@ -1718,7 +1714,7 @@ class HarnessProcessManager:
                 for conv_id, entry in self._entries.items():
                     if entry.last_used_at > cutoff:
                         continue
-                    if conv_id in self._in_flight_response_ids:
+                    if conv_id in self._in_flight_response_ids or entry.has_background_work:
                         continue
                     stale.append(conv_id)
             for conv_id in stale:

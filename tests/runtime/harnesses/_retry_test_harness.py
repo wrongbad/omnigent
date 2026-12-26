@@ -32,8 +32,6 @@ import os
 import signal
 from pathlib import Path
 
-from fastapi import FastAPI
-
 from omnigent.runtime.harnesses._scaffold import HarnessApp, TurnContext
 from omnigent.server.schemas import CreateResponseRequest, OutputTextDeltaEvent
 
@@ -124,9 +122,9 @@ class _RetryTestHarness(HarnessApp):
         )
 
 
-def create_app() -> FastAPI:
+def create_app() -> HarnessApp:
     """
-    Build the retry-test fixture harness's FastAPI app.
+    Build the retry-test fixture harness.
 
     Required entry point per the harness contract. Wires the
     scaffold around :class:`_RetryTestHarness`.
@@ -135,4 +133,4 @@ def create_app() -> FastAPI:
         contract routes (POST /v1/responses, PATCH, cancel,
         etc.) backed by the test-controllable harness.
     """
-    return _RetryTestHarness().build()
+    return _RetryTestHarness()

@@ -553,7 +553,7 @@ namespace-qualified `AP_PID` owner claim so orphan cleanup recognizes the
 directory as live. Recreated directories use mode `0700`; bound sockets use
 `0600`. This recovery also runs with diagnostic capture disabled.
 
-A missing socket parent otherwise causes uvicorn's `create_unix_server` to
+A missing socket parent otherwise causes `asyncio.start_unix_server` to
 raise `FileNotFoundError`, followed by an exited-during-spawn error in the
 runner. Continued deletion during startup, permission errors and filesystem
 failures can still prevent binding; retain the harness traceback to distinguish

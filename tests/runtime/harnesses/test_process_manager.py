@@ -52,6 +52,7 @@ from omnigent.runtime.harnesses.process_manager import (
     _TMP_PARENT_ENV_VAR,
     HarnessProcessManager,
     NoLiveHarnessError,
+    _can_connect_uds,
     _default_tmp_parent,
     _HarnessHttpClient,
     _kill_orphan_runners,
@@ -62,6 +63,7 @@ from omnigent.runtime.harnesses.process_manager import (
     _SubprocessEntry,
     sweep_orphaned_harness_processes,
 )
+from tests.runtime.harnesses._test_harness import ask
 
 _TEST_HARNESS_NAME = "test"
 _TEST_HARNESS_MODULE = "tests.runtime.harnesses._test_harness"
@@ -180,17 +182,11 @@ async def test_harness_client_delivers_json_with_surrogate_text(
     manager: HarnessProcessManager,
 ) -> None:
     """Surrogates in retained content cannot crash HTTPX before harness delivery."""
-    event = {"type": "interrupt", "content": "Привет 🐍 recording-\udcff.txt \ud800"}
+    text = "Привет 🐍 recording-\udcff.txt \ud800"
     await manager.start()
     try:
         client = await manager.get_client("conv_unicode", _TEST_HARNESS_NAME)
-        async with client.stream(
-            "POST", "/v1/sessions/conv_unicode/events", json=event
-        ) as response:
-            assert response.status_code == 204
-        assert response.request.headers["content-type"] == "application/json"
-        assert json.loads(response.request.content) == event
-        assert "Привет 🐍" in response.request.content.decode("utf-8")
+        assert await ask(client, f"echo {text}") == text
     finally:
         await manager.shutdown()
 
@@ -408,10 +404,8 @@ async def test_get_client_spawns_and_serves(
         if removed_directory is not None and os.name == "posix":
             assert manager.instance_dir.stat().st_mode & 0o777 == 0o700
             assert manager.socket_path("conv_a").stat().st_mode & 0o777 == 0o600
-        # The runner stashed the conversation id on app.state per
-        # the contract; verify the round-trip works.
-        cid_resp = await client.get("/conversation-id")
-        assert cid_resp.json() == {"conversation_id": "conv_a"}
+        # The process serves the conversation it was spawned for.
+        assert await ask(client, "conversation-id") == "conv_a"
     finally:
         await manager.shutdown()
 
@@ -459,11 +453,11 @@ async def test_get_client_caches_subprocess(
     await manager.start()
     try:
         client_a = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
-        pid_first = (await client_a.get("/pid")).json()["pid"]
+        pid_first = await ask(client_a, "pid")
         # Same conv_id again — should hit the cached client.
         client_a_again = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
         assert client_a_again is client_a
-        pid_second = (await client_a_again.get("/pid")).json()["pid"]
+        pid_second = await ask(client_a_again, "pid")
         # Same subprocess proves no respawn happened on the
         # second call.
         assert pid_first == pid_second
@@ -486,8 +480,8 @@ async def test_get_client_isolates_per_conversation(
         client_a = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
         client_b = await manager.get_client("conv_b", _TEST_HARNESS_NAME)
         assert client_a is not client_b
-        pid_a = (await client_a.get("/pid")).json()["pid"]
-        pid_b = (await client_b.get("/pid")).json()["pid"]
+        pid_a = await ask(client_a, "pid")
+        pid_b = await ask(client_b, "pid")
         # Different subprocesses → different PIDs. If they matched
         # we'd be running both conversations through one process,
         # violating the isolation guarantee.
@@ -510,7 +504,7 @@ async def test_release_terminates_subprocess(
         client = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
         # Capture the subprocess PID via the introspection endpoint;
         # if release worked, the PID won't be alive after.
-        pid = (await client.get("/pid")).json()["pid"]
+        pid = await ask(client, "pid")
         socket_path = manager.instance_dir / "conv-conv_a.sock"
         assert socket_path.exists()
         await manager.release("conv_a")
@@ -594,7 +588,7 @@ async def test_close_entry_kills_process_when_aclose_raises(
     await manager.start()
     try:
         client = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
-        pid = (await client.get("/pid")).json()["pid"]
+        pid = await ask(client, "pid")
         entry = manager._entries["conv_a"]
 
         async def _boom() -> None:
@@ -853,7 +847,7 @@ async def test_get_client_respawns_after_crash(
     await manager.start()
     try:
         client = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
-        original_pid = (await client.get("/pid")).json()["pid"]
+        original_pid = await ask(client, "pid")
         if response_id is not None:
             manager.mark_in_flight("conv_a", response_id)
             assert await manager.get_client("conv_a", _TEST_HARNESS_NAME) is client
@@ -862,7 +856,7 @@ async def test_get_client_respawns_after_crash(
         await asyncio.wait_for(manager._entries["conv_a"].process.wait(), timeout=2.0)
         # Now get_client should detect the corpse and respawn.
         new_client = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
-        new_pid = (await new_client.get("/pid")).json()["pid"]
+        new_pid = await ask(new_client, "pid")
         # New PID proves a fresh subprocess; same PID would mean
         # crash detection is broken.
         assert new_pid != original_pid
@@ -914,7 +908,7 @@ async def test_get_client_respawns_when_socket_pathname_vanishes(
     await manager.start()
     try:
         client = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
-        original_pid = (await client.get("/pid")).json()["pid"]
+        original_pid = await ask(client, "pid")
         if response_id is not None:
             manager.mark_in_flight("conv_a", response_id)
         socket_path = manager.socket_path("conv_a")
@@ -935,7 +929,7 @@ async def test_get_client_respawns_when_socket_pathname_vanishes(
         assert _pid_alive(original_pid)
 
         new_client = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
-        new_pid = (await new_client.get("/pid")).json()["pid"]
+        new_pid = await ask(new_client, "pid")
         assert new_pid != original_pid
         assert _pid_alive(new_pid)
         assert socket_path.exists()
@@ -998,12 +992,12 @@ async def test_get_client_respawns_on_harness_change(
     await manager.start()
     try:
         client_first = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
-        pid_first = (await client_first.get("/pid")).json()["pid"]
+        pid_first = await ask(client_first, "pid")
         manager.mark_in_flight("conv_a", "resp_switch")
 
         # Same conversation, DIFFERENT harness → must respawn.
         client_second = await manager.get_client("conv_a", "test2")
-        pid_second = (await client_second.get("/pid")).json()["pid"]
+        pid_second = await ask(client_second, "pid")
 
         # Different PID proves the harness-change branch tore down the old
         # subprocess and spawned a new one. Same PID would mean the switch
@@ -1040,7 +1034,7 @@ async def test_get_client_respawns_on_model_change(
             _TEST_HARNESS_NAME,
             env={"HARNESS_TEST_MODEL": "model-a"},
         )
-        pid_first = (await client_first.get("/pid")).json()["pid"]
+        pid_first = await ask(client_first, "pid")
 
         # Same conversation, SAME model → must reuse the cached subprocess.
         client_same = await manager.get_client(
@@ -1048,7 +1042,7 @@ async def test_get_client_respawns_on_model_change(
             _TEST_HARNESS_NAME,
             env={"HARNESS_TEST_MODEL": "model-a"},
         )
-        pid_same = (await client_same.get("/pid")).json()["pid"]
+        pid_same = await ask(client_same, "pid")
         assert pid_same == pid_first
 
         # Same conversation, DIFFERENT model → must respawn.
@@ -1057,7 +1051,7 @@ async def test_get_client_respawns_on_model_change(
             _TEST_HARNESS_NAME,
             env={"HARNESS_TEST_MODEL": "model-b"},
         )
-        pid_second = (await client_second.get("/pid")).json()["pid"]
+        pid_second = await ask(client_second, "pid")
 
         # Different PID proves the model-change branch tore down the old
         # subprocess and spawned a new one. Same PID would mean the model
@@ -1233,12 +1227,12 @@ async def test_get_client_any_harness_sentinel_reuses_subprocess(
     await manager.start()
     try:
         client_first = await manager.get_client("conv_a", _TEST_HARNESS_NAME)
-        pid_first = (await client_first.get("/pid")).json()["pid"]
+        pid_first = await ask(client_first, "pid")
 
         # Harness-agnostic sentinel → must hit the cached client, not respawn.
         client_any = await manager.get_client("conv_a", "any")
         assert client_any is client_first
-        pid_any = (await client_any.get("/pid")).json()["pid"]
+        pid_any = await ask(client_any, "pid")
         # Same PID proves no respawn. A different PID means the "any" sentinel
         # spuriously tripped the harness-change branch (the bug this guards).
         assert pid_any == pid_first
@@ -1313,7 +1307,7 @@ async def test_get_client_seeds_model_and_reuses_without_respawn(
         entry = manager._entries["conv_a"]
         # The first spawn baked the seeded model into the entry.
         assert entry.model == "model-x"
-        pid_first = (await client_first.get("/pid")).json()["pid"]
+        pid_first = await ask(client_first, "pid")
 
         # Identical model env → cached entry, no respawn.
         client_second = await manager.get_client(
@@ -1321,7 +1315,7 @@ async def test_get_client_seeds_model_and_reuses_without_respawn(
         )
         assert client_second is client_first
         assert manager._entries["conv_a"] is entry
-        pid_second = (await client_second.get("/pid")).json()["pid"]
+        pid_second = await ask(client_second, "pid")
         # Same PID proves no respawn happened on the second identical call.
         assert pid_second == pid_first
     finally:
@@ -1819,7 +1813,7 @@ async def test_orphan_sweep_from_another_pid_namespace_keeps_a_live_harness(
     try:
         conversation_id = "conv-live-in-host-ns"
         client = await manager.get_client(conversation_id, _TEST_HARNESS_NAME)
-        harness_pid = (await client.get("/pid")).json()["pid"]
+        harness_pid = await ask(client, "pid")
 
         sweep = (
             "import asyncio, pathlib, sys\n"
@@ -1849,13 +1843,9 @@ async def test_orphan_sweep_from_another_pid_namespace_keeps_a_live_harness(
 
         socket_path = manager.socket_path(conversation_id)
         assert socket_path.exists()
-        # Fresh connection: the cached client's keepalive could otherwise
-        # reuse a socket opened before the sweep ran.
-        async with httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(uds=str(socket_path)),
-            base_url="http://harness.local",
-        ) as fresh:
-            assert (await fresh.get("/pid")).json()["pid"] == harness_pid
+        # A new connection too, not only the one the cached client holds.
+        assert await _can_connect_uds(socket_path)
+        assert await ask(client, "pid") == harness_pid
     finally:
         await manager.shutdown()
 
@@ -2081,10 +2071,9 @@ async def test_get_client_env_override_propagates_to_subprocess(
             env={"HARNESS_TEST_CUSTOM": "marker_alpha"},
         )
         # Subprocess saw the override in its env.
-        resp = await client.get("/env/HARNESS_TEST_CUSTOM")
-        assert resp.json() == {"value": "marker_alpha"}
+        assert await ask(client, "env HARNESS_TEST_CUSTOM") == "marker_alpha"
         expected_policy = policy if inherit_policy else None
-        assert (await client.get(f"/env/{policy_key}")).json() == {"value": expected_policy}
+        assert await ask(client, f"env {policy_key}") == expected_policy
         entry = manager._entries["conv_env"]
         assert entry.os_env_config == expected_policy
         if not change_policy_during_spawn:
@@ -2096,7 +2085,7 @@ async def test_get_client_env_override_propagates_to_subprocess(
             )
             assert replacement is not client
             assert entry.process.returncode is not None
-            assert (await replacement.get(f"/env/{policy_key}")).json() == {"value": policy}
+            assert await ask(replacement, f"env {policy_key}") == policy
             assert manager._entries["conv_env"].os_env_config == policy
     finally:
         await manager.shutdown()
@@ -2124,11 +2113,9 @@ async def test_spawned_harness_requires_desktop_session_grant(
             },
         )
         for name, value in session_env.items():
-            response = await client.get(f"/env/{name}")
-            assert response.json() == {"value": value if desktop_granted else None}
+            assert await ask(client, f"env {name}") == (value if desktop_granted else None)
             assert os.environ[name] == value
-        response = await client.get("/env/HARNESS_CODEX_GATEWAY_AUTH_COMMAND")
-        assert response.json() == {"value": auth_command}
+        assert await ask(client, "env HARNESS_CODEX_GATEWAY_AUTH_COMMAND") == auth_command
     finally:
         await manager.shutdown()
 
@@ -2157,10 +2144,8 @@ async def test_get_client_env_override_is_per_conversation(
             _TEST_HARNESS_NAME,
             env={"HARNESS_TEST_CUSTOM": "beta"},
         )
-        resp_a = await client_a.get("/env/HARNESS_TEST_CUSTOM")
-        resp_b = await client_b.get("/env/HARNESS_TEST_CUSTOM")
-        assert resp_a.json()["value"] == "alpha"
-        assert resp_b.json()["value"] == "beta"
+        assert await ask(client_a, "env HARNESS_TEST_CUSTOM") == "alpha"
+        assert await ask(client_b, "env HARNESS_TEST_CUSTOM") == "beta"
     finally:
         await manager.shutdown()
 
@@ -2180,7 +2165,7 @@ async def test_runner_subprocess_exits_on_sigterm(
     await manager.start()
     try:
         client = await manager.get_client("conv_sigterm", _TEST_HARNESS_NAME)
-        runner_pid = (await client.get("/pid")).json()["pid"]
+        runner_pid = await ask(client, "pid")
         os.kill(runner_pid, signal.SIGTERM)
 
         for _ in range(60):
@@ -2215,13 +2200,14 @@ async def test_runner_subprocess_exits_when_spawning_parent_exits(
         import pathlib
         from omnigent.runtime.harnesses import _HARNESS_MODULES
         from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+        from tests.runtime.harnesses._test_harness import ask
 
         async def main():
             _HARNESS_MODULES[{_TEST_HARNESS_NAME!r}] = {_TEST_HARNESS_MODULE!r}
             mgr = HarnessProcessManager(tmp_parent=pathlib.Path({str(short_tmp_parent)!r}))
             await mgr.start()
             client = await mgr.get_client('conv_parent_death', {_TEST_HARNESS_NAME!r})
-            pid = (await client.get('/pid')).json()['pid']
+            pid = await ask(client, 'pid')
             print(pid, flush=True)
             os._exit(0)
 
@@ -2254,11 +2240,9 @@ async def test_runner_subprocess_hard_exits_when_sigterm_shutdown_wedges(
     manager: HarnessProcessManager,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A SIGTERM'ed runner hard-exits even if uvicorn shutdown wedges.
+    """A SIGTERM'ed runner hard-exits even if its shutdown wedges.
 
-    The fixture starts a background task that ignores cancellation,
-    which prevents uvicorn's graceful shutdown from reaching lifespan
-    teardown. This exercises the fallback for plain
+    The fixture's shutdown hook never returns. This exercises the fallback for plain
     ``pkill -f omnigent.runtime.harnesses._runner``: the runner
     should not remain alive forever just because graceful shutdown is
     stuck.
@@ -2268,9 +2252,8 @@ async def test_runner_subprocess_hard_exits_when_sigterm_shutdown_wedges(
     await manager.start()
     try:
         client = await manager.get_client("conv_stuck_sigterm", _TEST_HARNESS_NAME)
-        runner_pid = (await client.get("/pid")).json()["pid"]
-        resp = await client.get("/stuck-shutdown")
-        assert resp.json()["status"] == "stuck_task_started"
+        runner_pid = await ask(client, "pid")
+        await ask(client, "stuck-shutdown")
         os.kill(runner_pid, signal.SIGTERM)
 
         for _ in range(40):

@@ -16,6 +16,7 @@ import pytest
 
 from omnigent.db.utils import generate_task_id
 from omnigent.inner import acp_executor as acp
+from omnigent.inner.executor import InterruptOutcome
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.runtime.harnesses._scaffold import TurnContext
 from omnigent.server.schemas import CreateResponseRequest
@@ -138,10 +139,8 @@ def cancel_scenario(
             try:
                 await asyncio.wait_for(prompt_ready.wait(), timeout=2)
                 # The HTTP interrupt path returns while the delayed response is outstanding.
-                reply = await asyncio.wait_for(
-                    adapter._handle_interrupt_event(), timeout=grace / 4
-                )
-                assert reply.status_code == 204
+                reply = await asyncio.wait_for(adapter.interrupt_turn(), timeout=grace / 4)
+                assert reply is InterruptOutcome.INTERRUPTED
                 assert not any(name == "terminate" for name, _ in events)
                 if answer == "delayed":
                     assert not any(name == "response_written" for name, _ in events)

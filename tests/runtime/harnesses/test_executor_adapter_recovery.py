@@ -26,7 +26,7 @@ from omnigent.runtime.harnesses._executor_adapter import (
     _ORPHAN_RESYNC_THRESHOLD,
     ExecutorAdapter,
 )
-from omnigent.runtime.harnesses._scaffold import ToolResultEvent, TurnContext
+from omnigent.runtime.harnesses._scaffold import TurnContext
 from omnigent.server.schemas import CreateResponseRequest
 
 _ADAPTER_LOGGER = "omnigent.runtime.harnesses._executor_adapter"
@@ -635,7 +635,7 @@ async def test_tier1_reset_preserves_scaffold_registry() -> None:
     """Review FIX-5: Tier-1 reset clears executor binding but NOT the registry.
 
     ``_in_flight`` and ``_active_turn_ctx`` are owned by the scaffold's
-    ``_start_or_inject_turn``/``_teardown_turn`` and back the tool-result
+    ``begin_turn``/``_teardown_turn`` and back the tool-result
     resolver. The orphan self-heal must drop only the executor + current-turn
     binding; clearing the scaffold registry would strand parked tool futures.
     """
@@ -667,7 +667,7 @@ async def test_slow_tool_result_after_reset_still_resolves() -> None:
     """Review FIX-5 (Mode A): a slow legit tool result delivered AFTER a Tier-1
     reset still resolves its parked Future — it does not hang.
 
-    The result arrives via ``_handle_tool_result_event``, which resolves
+    The result arrives via ``complete_tool``, which resolves
     whichever ``_in_flight`` turn holds the matching ``call_id``. Were the
     Tier-1 reset to clear ``_in_flight``, the resolver would find no entry and
     the awaiting Future would hang forever.
@@ -686,9 +686,7 @@ async def test_slow_tool_result_after_reset_still_resolves() -> None:
     await adapter._maybe_resync_on_orphan()
 
     # The slow tool result lands AFTER the reset and must still resolve.
-    await adapter._handle_tool_result_event(
-        ToolResultEvent(type="tool_result", call_id="call_slow", output="late-result")
-    )
+    assert adapter.complete_tool("call_slow", "late-result")
     assert fut.done()
     assert await asyncio.wait_for(fut, timeout=1.0) == "late-result"
 
@@ -719,9 +717,7 @@ async def test_new_turn_registered_during_reset_survives() -> None:
 
     # The newly registered turn survived the reset and is still discoverable.
     assert adapter._in_flight.get("resp_new") is new_ctx
-    await adapter._handle_tool_result_event(
-        ToolResultEvent(type="tool_result", call_id="call_new", output="ok")
-    )
+    assert adapter.complete_tool("call_new", "ok")
     assert await asyncio.wait_for(fut, timeout=1.0) == "ok"
 
 

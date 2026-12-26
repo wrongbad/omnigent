@@ -42,8 +42,6 @@ import logging
 import os
 from typing import TYPE_CHECKING
 
-from fastapi import FastAPI
-
 if TYPE_CHECKING:
     pass
 
@@ -53,6 +51,7 @@ from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.inner.qwen_executor import QwenExecutor
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 _logger = logging.getLogger(__name__)
 
@@ -110,21 +109,18 @@ def _build_qwen_executor() -> Executor:
     )
 
 
-def create_app() -> FastAPI:
+def create_app() -> HarnessApp:
     """
-    Build the qwen harness's FastAPI app.
+    Build the qwen harness.
 
     Required entry point per the harness contract — the runner
     imports this module (resolved from
     :data:`omnigent.runtime.harnesses._HARNESS_MODULES`) and
     invokes ``create_app()`` to get the app it serves.
 
-    :returns: The FastAPI app from :class:`ExecutorAdapter`'s
-        :meth:`build` method, with all routes from the harness
-        API subset wired up. The wrapped :class:`QwenExecutor`
-        is constructed lazily on the first turn (so an absent
+    :returns: The :class:`ExecutorAdapter` that drives the executor. The
+        wrapped :class:`QwenExecutor` is constructed lazily on the first turn (so an absent
         ``qwen`` CLI surfaces as a request-time error, not a
-        FastAPI app-boot crash).
+        startup crash).
     """
-    adapter = ExecutorAdapter(executor_factory=_build_qwen_executor, harness_label="Qwen")
-    return adapter.build()
+    return ExecutorAdapter(executor_factory=_build_qwen_executor, harness_label="Qwen")

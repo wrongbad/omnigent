@@ -2,7 +2,7 @@
 Tests for the ``harness: hermes`` wrap shape.
 
 Mirror of ``tests/inner/test_pi_harness.py`` — verifies the wrap
-module has the same shape (registry entry, FastAPI app routes,
+module has the same shape (registry entry, served app,
 env-var-driven lazy executor construction). Does NOT exercise
 the real Hermes CLI; the inner ``HermesExecutor.__init__`` is
 lightweight enough that no mocking is needed for shape tests.
@@ -16,8 +16,8 @@ from __future__ import annotations
 import pytest
 
 from omnigent.inner import hermes_harness
-from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.harnesses import _HARNESS_MODULES
+from tests._helpers.acp import harness_client
 
 
 def test_harness_module_registered_in_module_registry() -> None:
@@ -29,24 +29,10 @@ def test_harness_module_registered_in_module_registry() -> None:
     assert _HARNESS_MODULES.get("hermes") == "omnigent.inner.hermes_harness"
 
 
-def test_create_app_returns_fastapi_with_required_routes() -> None:
-    """``create_app()`` returns a FastAPI app exposing the harness API.
-
-    Verifies the wrap successfully:
-    - Imports the executor adapter + Hermes executor module.
-    - Builds the FastAPI app via ExecutorAdapter.build().
-    - Mounts the standard harness routes.
-
-    The actual HermesExecutor is constructed lazily on the first
-    turn (not at app build time), so this test passes without
-    a real ``hermes`` CLI on PATH.
-    """
-    app = hermes_harness.create_app()
-    paths = {route.path for route in iter_effective_routes(app.routes)}
-    # Session-keyed harness API: liveness probe + single
-    # discriminated-event endpoint per §The Harness API Subset.
-    assert "/health" in paths
-    assert "/v1/sessions/{conversation_id}/events" in paths
+async def test_create_app_serves_the_harness() -> None:
+    """``create_app()`` builds without the vendor CLI or SDK, and answers over ACP."""
+    async with harness_client(hermes_harness.create_app()) as (client, _):
+        assert (await client.get("/health")).status_code == 200
 
 
 def test_executor_factory_reads_env_vars(

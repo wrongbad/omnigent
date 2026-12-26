@@ -55,7 +55,6 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, Response
-from fastapi.responses import StreamingResponse as _StreamingResponse
 
 import omnigent.runtime.harnesses._executor_adapter as _adapter_mod_recovery
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE
@@ -98,7 +97,6 @@ from omnigent.runtime.harnesses._executor_adapter import (
     _ORPHAN_RESYNC_THRESHOLD,
     ExecutorAdapter,
 )
-from omnigent.runtime.harnesses._scaffold import ToolResultEvent as _ToolResultEvent
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 from omnigent.runtime.prompt import (
     EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
@@ -12107,17 +12105,17 @@ async def test_unresolvable_sub_agent_is_refused_on_later_turns(second_turn: str
 
 @pytest.mark.asyncio
 async def test_approval_event_flattened_for_harness_scaffold() -> None:
-    """A nested approval envelope is flattened to the scaffold's ApprovalEvent.
+    """A nested approval envelope is flattened to the harness's ApprovalEvent.
 
     Regression for the elicitation-approval hang: the server forwards the
     verdict as ``{"type": "approval", "data": {...}}``, but the harness
-    scaffold's ``ApprovalEvent`` requires ``elicitation_id`` / ``action`` /
+    contract's ``ApprovalEvent`` requires ``elicitation_id`` / ``action`` /
     ``content`` at the TOP level. If the runner forwards the envelope verbatim
     the harness 422s and the parked ``ctx.elicit`` Future never resolves (the
     turn hangs after a human approves). The runner must translate the envelope
     into the flat event the scaffold validates — for every scaffold harness.
     """
-    from omnigent.runtime.harnesses._scaffold import ApprovalEvent
+    from omnigent.acp.http_events import ApprovalEvent
 
     captured: dict[str, Any] = {}
 
@@ -12155,14 +12153,14 @@ async def test_approval_event_flattened_for_harness_scaffold() -> None:
         "action": "accept",
         "content": {"note": "ok"},
     }
-    # And it validates as the scaffold's ApprovalEvent (i.e. no 422).
+    # And it validates as the harness's ApprovalEvent (i.e. no 422).
     ApprovalEvent.model_validate(captured["body"])
 
 
 @pytest.mark.asyncio
 async def test_approval_event_without_content_flattened() -> None:
     """A decline verdict with no form content flattens without a ``content`` key."""
-    from omnigent.runtime.harnesses._scaffold import ApprovalEvent
+    from omnigent.acp.http_events import ApprovalEvent
 
     captured: dict[str, Any] = {}
 
@@ -12787,10 +12785,6 @@ async def test_setup_base_exception_does_not_leave_active_turn(
 
 def _recovery_request(text: str = "hi") -> _CreateResponseRequest:
     return _CreateResponseRequest(model="agent", input=text)
-
-
-def _recovery_tool_result(call_id: str, output: str) -> _ToolResultEvent:
-    return _ToolResultEvent(type="tool_result", call_id=call_id, output=output)
 
 
 def _drain_recovery_status_events(queues: dict[str, Any], conv_id: str) -> list[dict[str, Any]]:
@@ -14300,14 +14294,6 @@ class _ChainProcessManager:
         self._sessions.discard(conversation_id)
 
 
-def _chain_request(text: str = "hi") -> _CreateResponseRequest:
-    return _CreateResponseRequest(model="agent", input=text)
-
-
-def _chain_tool_result(call_id: str, output: str) -> _ToolResultEvent:
-    return _ToolResultEvent(type="tool_result", call_id=call_id, output=output)
-
-
 def _chain_drain_status_events(queues: dict[str, Any], conv_id: str) -> list[dict[str, Any]]:
     queue = queues.get(conv_id)
     out: list[dict[str, Any]] = []
@@ -14318,17 +14304,17 @@ def _chain_drain_status_events(queues: dict[str, Any], conv_id: str) -> list[dic
     return out
 
 
-async def _chain_start_turn_stream(
-    adapter: ExecutorAdapter, request: _CreateResponseRequest
-) -> _StreamingResponse:
-    resp = await adapter._start_or_inject_turn(request)
-    assert isinstance(resp, _StreamingResponse), resp
-    return resp
+async def _chain_run_turn(adapter: ExecutorAdapter, text: str) -> asyncio.Task[None]:
+    """Begin a turn and consume its events, as the harness's ACP side does."""
+    request = _CreateResponseRequest(model="agent", input=text)
+    ctx = await adapter.begin_turn(request)
+    assert ctx is not None
 
+    async def drain() -> None:
+        async for _event in adapter.turn_events(request, ctx, "agent"):
+            pass
 
-async def _chain_drain_stream(body_iterator: Any) -> None:
-    async for _chunk in body_iterator:
-        pass
+    return asyncio.create_task(drain())
 
 
 async def _chain_spin_until(predicate: Any, *, limit: int = 200) -> None:
@@ -14356,8 +14342,7 @@ async def _run_three_factor_chain(adapter: ExecutorAdapter) -> tuple[Any, str]:
     )
     app.state.session_event_queues.pop(conv, None)
 
-    resp = await _chain_start_turn_stream(adapter, _chain_request("primary turn"))
-    consume_task: asyncio.Task[None] = asyncio.create_task(_chain_drain_stream(resp.body_iterator))
+    consume_task = await _chain_run_turn(adapter, "primary turn")
     pm.consume_task = consume_task
     await _chain_spin_until(lambda: _chain_wedged_dispatch_call_id(adapter) is not None)
     app.state.active_turns[conv] = None
@@ -14425,16 +14410,13 @@ async def test_three_factor_chain_self_heals_and_recovers(
 
     cont_executor = _DispatchParkingExecutor(events=[_RecoveryTurnComplete(response="ok")])
     adapter._executor_factory = lambda: cont_executor
-    cont_resp = await _chain_start_turn_stream(adapter, _chain_request("continuation work"))
-    cont_consume: asyncio.Task[None] = asyncio.create_task(
-        _chain_drain_stream(cont_resp.body_iterator)
-    )
+    cont_consume = await _chain_run_turn(adapter, "continuation work")
 
     await _chain_spin_until(lambda: _chain_wedged_dispatch_call_id(adapter) is not None)
     cont_call_id = _chain_wedged_dispatch_call_id(adapter)
     assert cont_call_id is not None and cont_call_id != "call_inflight"
 
-    await adapter._handle_tool_result_event(_chain_tool_result(cont_call_id, "dispatched-live"))
+    assert adapter.complete_tool(cont_call_id, "dispatched-live")
     await asyncio.gather(cont_consume, return_exceptions=True)
     await _chain_spin_until(lambda: adapter._current_ctx is None)
     assert adapter._orphan_callback_count == 0
@@ -14709,8 +14691,7 @@ async def _run_respawn_chain(
     app.state.session_event_queues.pop(conv, None)
     assert pm.respawn_hook is not None
 
-    resp = await _chain_start_turn_stream(adapter, _chain_request("primary turn"))
-    consume_task: asyncio.Task[None] = asyncio.create_task(_chain_drain_stream(resp.body_iterator))
+    consume_task = await _chain_run_turn(adapter, "primary turn")
     pm.consume_task = consume_task
     await _chain_spin_until(lambda: _chain_wedged_dispatch_call_id(adapter) is not None)
     app.state.active_turns[conv] = None
@@ -14768,14 +14749,11 @@ async def test_model_switch_mid_turn_orphan_burst_next_turn_recovers(
 
     cont_executor = _DispatchParkingExecutor(events=[_RecoveryTurnComplete(response="ok")])
     adapter._executor_factory = lambda: cont_executor
-    cont_resp = await _chain_start_turn_stream(adapter, _chain_request("continuation work"))
-    cont_consume: asyncio.Task[None] = asyncio.create_task(
-        _chain_drain_stream(cont_resp.body_iterator)
-    )
+    cont_consume = await _chain_run_turn(adapter, "continuation work")
     await _chain_spin_until(lambda: _chain_wedged_dispatch_call_id(adapter) is not None)
     cont_call_id = _chain_wedged_dispatch_call_id(adapter)
     assert cont_call_id is not None
-    await adapter._handle_tool_result_event(_chain_tool_result(cont_call_id, "dispatched-live"))
+    assert adapter.complete_tool(cont_call_id, "dispatched-live")
     await asyncio.gather(cont_consume, return_exceptions=True)
     await _chain_spin_until(lambda: adapter._current_ctx is None)
     assert adapter._orphan_callback_count == 0
@@ -16929,8 +16907,25 @@ async def test_eager_mcp_cache_keeps_named_child_scope_after_revision_change(mon
 async def test_turn_opener_echo_survives_merged_and_queued_inputs(
     started_manager: HarnessProcessManager,
     delivery: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import uuid
+
+    from omnigent.acp.turns import Turn
+
+    events, echoed = Turn.events, []
+
+    async def echo_the_first_opener(turn: Turn) -> AsyncIterator[Any]:
+        """Repeat the first turn's opener just before that turn ends."""
+        async for event in events(turn):
+            if event.type == "response.in_progress":
+                opener = event
+            elif event.type == "response.completed" and not echoed:
+                echoed.append(turn)
+                yield opener
+            yield event
+
+    monkeypatch.setattr(Turn, "events", echo_the_first_opener)
 
     opening_id, later_id = uuid.uuid4().hex, uuid.uuid4().hex
     session_id = uuid.uuid4().hex

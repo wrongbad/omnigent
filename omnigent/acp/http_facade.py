@@ -17,23 +17,31 @@ import json
 import logging
 import re
 from collections.abc import AsyncIterator
-from typing import Any
 
 import httpx
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from omnigent.acp import extension as ext
 from omnigent.acp import protocol as acp
 from omnigent.acp.client import AcpClient, NoActiveTurn
 from omnigent.acp.connection import ConnectionClosed, JsonObject, JsonRpcError
+from omnigent.acp.http_events import (
+    ApprovalEvent,
+    InboundEventRequest,
+    InterruptEvent,
+    MessageEvent,
+    PolicyVerdictEvent,
+    ToolResultEvent,
+)
 from omnigent.acp.turns import Turn
 from omnigent.automation_permissions import FACTORY_ROLE_AUTOMATION_HEADER
-from omnigent.server.schemas import CreateResponseRequest, ElicitationResult, HarnessStreamEvent
+from omnigent.server.schemas import CreateResponseRequest, HarnessStreamEvent
 
 _logger = logging.getLogger(__name__)
 
 _SESSION_PATH = re.compile(r"^/v1/sessions/([^/]+)/(events|mcp-status|mcp-reconnect)$")
-_INTERRUPT_STATUS = {"interrupted": 204, "already_finished": 200, "not_running": 404}
+_INTERRUPT_STATUS = {"interrupted": 204, "already_finished": 200}
+_EVENT: TypeAdapter[InboundEventRequest] = TypeAdapter(InboundEventRequest)
 
 
 class AcpHarnessTransport(httpx.AsyncBaseTransport):
@@ -46,8 +54,11 @@ class AcpHarnessTransport(httpx.AsyncBaseTransport):
         await self.acp.close()
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        # The caller's read timeout covers an answer, not the turn that a stream carries.
+        timeout = (request.extensions.get("timeout") or {}).get("read")
         try:
-            return await self._route(request)
+            async with asyncio.timeout(timeout):
+                return await self._route(request)
         except ConnectionClosed as exc:
             raise httpx.RemoteProtocolError(str(exc), request=request) from exc
         except (ConnectionError, FileNotFoundError) as exc:
@@ -60,6 +71,7 @@ class AcpHarnessTransport(httpx.AsyncBaseTransport):
     async def _route(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == "/health":
+            await self.acp.ready()
             return _reply(200, {"status": "ok"})
         match = _SESSION_PATH.match(path)
         if match is None:
@@ -87,63 +99,61 @@ class AcpHarnessTransport(httpx.AsyncBaseTransport):
         return await self._event(request, body)
 
     async def _event(self, request: httpx.Request, body: JsonObject) -> httpx.Response:
-        match body.get("type"):
-            case "message":
-                return await self._message(request, body)
-            case "agent_turn":
-                turn = self.acp.claim_turn()
-                if turn is None:
-                    return _error(409, "conflict", "the agent started no turn")
-                return self._stream(request, turn)
-            case "interrupt":
-                try:
-                    outcome = await self.acp.interrupt()
-                except NoActiveTurn:
-                    outcome = "not_running"
-                if outcome == "not_running":
-                    return _error(404, "not_found", "no in-flight turn to interrupt")
-                return _reply(_INTERRUPT_STATUS.get(outcome, 503))
-            case "tool_result" if _has_strings(body, "call_id", "output"):
-                self.acp.give_tool_output(body["call_id"], body["output"])
-                return _reply(204)
-            case "policy_verdict" if _has_strings(body, "evaluation_id", "action"):
-                verdict = {key: body[key] for key in ("action", "reason", "data") if key in body}
-                if not self.acp.give_verdict(body["evaluation_id"], verdict):
+        if body.get("type") == "agent_turn":
+            turn = self.acp.claim_turn()
+            if turn is None:
+                return _error(409, "conflict", "the agent started no turn")
+            return self._stream(request, turn)
+        try:
+            event = _EVENT.validate_python(body)
+            message = event.to_create_request() if isinstance(event, MessageEvent) else None
+        except ValidationError as exc:
+            detail = exc.errors(include_url=False, include_input=False, include_context=False)
+            return _reply(422, {"detail": detail})
+        if message is not None:
+            return await self._message(request, message)
+        match event:
+            case InterruptEvent():
+                return await self._interrupt()
+            case ToolResultEvent():
+                self.acp.give_tool_output(event.call_id, event.output)
+            case PolicyVerdictEvent():
+                verdict = event.model_dump(include={"action", "reason", "data"}, exclude_none=True)
+                if not self.acp.give_verdict(event.evaluation_id, verdict):
                     # A dropped verdict leaves its turn parked until the eval timeout.
                     _logger.warning(
-                        "Policy verdict %s matched no pending evaluation", body["evaluation_id"]
+                        "Policy verdict %s matched no pending evaluation", event.evaluation_id
                     )
-                return _reply(204)
-            case "approval" if _has_strings(body, "elicitation_id", "action"):
-                try:
-                    answer = ElicitationResult(action=body["action"], content=body.get("content"))
-                except ValidationError as exc:
-                    return _reply(422, {"detail": exc.errors(include_url=False)})
-                if self.acp.give_answer(body["elicitation_id"], answer):
-                    return _reply(204)
-                return _error(
-                    404, "not_found", f"no outstanding elicitation {body['elicitation_id']!r}"
-                )
-        return _reply(422, {"detail": f"invalid {body.get('type')!r} event"})
+            case ApprovalEvent():
+                if not self.acp.give_answer(event.elicitation_id, event.to_elicitation_result()):
+                    text = f"no outstanding elicitation {event.elicitation_id!r}"
+                    return _error(404, "not_found", text)
+        return _reply(204)
 
-    async def _message(self, request: httpx.Request, body: JsonObject) -> httpx.Response:
-        payload = {key: value for key, value in body.items() if key not in ("type", "role")}
-        payload["input"] = payload.pop("content", None)
+    async def _interrupt(self) -> httpx.Response:
         try:
-            CreateResponseRequest.model_validate(payload)
-        except ValidationError as exc:
-            return _reply(422, {"detail": exc.errors(include_url=False, include_input=False)})
+            outcome = await self.acp.interrupt()
+        except NoActiveTurn:
+            outcome = "not_running"
+        if outcome == "not_running":
+            return _error(404, "not_found", "no in-flight turn to interrupt")
+        return _reply(_INTERRUPT_STATUS.get(outcome, 503))
+
+    async def _message(
+        self, request: httpx.Request, message: CreateResponseRequest
+    ) -> httpx.Response:
+        body = message.model_dump(mode="python", exclude_unset=True)
         if self.acp.active_turn is not None:
-            await self.acp.steer(payload)
+            await self.acp.steer(body)
             return _reply(204)
-        if payload.get("injection_id") is not None:
+        if message.injection_id is not None:
             # The runner keeps the message buffered for its continuation turn, so a turn
             # started here would run unseen.
             return _error(409, "conflict", "no active turn to inject into")
-        if payload.get("model") is None:
+        if message.model is None:
             return _error(400, "invalid_input", "model is required when starting a new turn")
         factory_role = request.headers.get(FACTORY_ROLE_AUTOMATION_HEADER) == "true"
-        turn = await self.acp.start_turn(payload, factory_role=factory_role)
+        turn = await self.acp.start_turn(body, factory_role=factory_role)
         return self._stream(request, turn)
 
     def _stream(self, request: httpx.Request, turn: Turn) -> httpx.Response:
@@ -206,7 +216,3 @@ def _mcp_reply(result: JsonObject | None) -> httpx.Response:
             404, {"error": "unsupported", "detail": "This harness does not report MCP status."}
         )
     return _reply(int(result.get("status") or 502), result.get("body"))
-
-
-def _has_strings(body: dict[str, Any], *names: str) -> bool:
-    return all(isinstance(body.get(name), str) for name in names)

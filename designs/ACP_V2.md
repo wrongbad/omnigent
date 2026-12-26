@@ -74,4 +74,36 @@ client that ignores it still reads the session correctly.
 
 ## Status
 
-See the end of this file for what is done and what is not.
+The spec is a preview (schema 2.0.0-beta.9). `tests/acp/schema/` pins the one this follows,
+and the tests validate every message against it.
+
+Done:
+
+- The runner drives every harness process over ACP v2. The private HTTP and SSE protocol,
+  its FastAPI app and uvicorn are gone from the harness process.
+- All 25 harness modules are served by one bridge, `omnigent/acp/agent.py`. A module's
+  `create_app()` returns its `HarnessApp`, unbuilt.
+- The policy gate the v1 client had is shared (`omnigent/acp/permissions.py`).
+
+Next, in this order:
+
+1. Agents that speak v2 themselves: a `protocol_version: 2` choice on an `acp.agents`
+   row, and the relay that sandboxes the agent and passes its messages through.
+2. Turns that the agent starts itself: `AcpClient.on_agent_turn` exists, and the runner
+   does not listen to it yet, so such output waits for the next message.
+3. Goose, Qwen and Kimi each keep their own v1 client. Fold them into `AcpExecutor`.
+
+Kept on purpose, or not yet removed:
+
+- **`AcpHarnessTransport`** (`omnigent/acp/http_facade.py`). The runner still speaks httpx
+  and SSE to it, in process. Nothing goes over HTTP; the shape stays because
+  `omnigent/runner/app.py` and its tests are written against it. Replacing it means the
+  runner calls `AcpClient` and reads `Turn.events()` directly.
+- **`HarnessApp` and `ExecutorAdapter`** hold the turn logic the bridge serves.
+
+Tested here: the bridge, the client, the policy boundary, and real harness subprocesses
+over both kinds of socket, with stand-in executors. The harness modules are tested as far
+as building, serving and reading their configuration. No vendor CLI or account was
+available, so no harness has run a real turn over ACP v2: check claude-sdk, codex,
+openai-agents, pi, cursor, copilot, antigravity, goose, qwen, kimi, hermes, genie, acp and
+each native harness once before release.

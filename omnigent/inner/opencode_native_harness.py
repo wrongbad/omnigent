@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from fastapi import FastAPI
-
 from omnigent.inner.executor import Executor
 from omnigent.inner.opencode_native_executor import OpenCodeNativeExecutor
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 
 def _build_opencode_native_executor() -> Executor:
@@ -19,11 +18,10 @@ def _build_opencode_native_executor() -> Executor:
     return OpenCodeNativeExecutor()
 
 
-def create_app() -> FastAPI:
+def create_app() -> HarnessApp:
     """
-    Build the ``opencode-native`` harness FastAPI app.
+    Build the ``opencode-native`` harness.
 
-    :returns: The FastAPI app from :class:`ExecutorAdapter`.
+    :returns: The :class:`ExecutorAdapter` that drives the executor.
     """
-    adapter = ExecutorAdapter(executor_factory=_build_opencode_native_executor)
-    return adapter.build()
+    return ExecutorAdapter(executor_factory=_build_opencode_native_executor)

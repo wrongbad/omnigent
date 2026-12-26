@@ -93,8 +93,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from fastapi import FastAPI
-
 from omnigent.harness_startup_config import resolve_harness_path
 from omnigent.inner.codex_executor import CodexExecutor
 from omnigent.inner.datamodel import OSEnvSpec
@@ -104,6 +102,7 @@ from omnigent.inner.model_signer import SignerLaunchConfig
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 from omnigent.spec.types import RetryPolicy
 
 _logger = logging.getLogger(__name__)
@@ -337,7 +336,7 @@ def _build_codex_executor() -> Executor:
     turn. Heavyweight init (CLI discovery, eager Databricks
     credential resolution) happens at this point — operators
     see the failure surface as a startup error on the first
-    request, not at FastAPI app boot.
+    request, not at process start.
 
     :returns: A configured :class:`CodexExecutor` instance.
     :raises ImportError: If the ``codex`` CLI isn't on PATH and
@@ -396,20 +395,17 @@ def _build_codex_executor() -> Executor:
     )
 
 
-def create_app() -> FastAPI:
+def create_app() -> HarnessApp:
     """
-    Build the codex harness's FastAPI app.
+    Build the codex harness.
 
     Required entry point per the harness contract — the runner
     imports this module (resolved from
     :data:`omnigent.runtime.harnesses._HARNESS_MODULES`) and
     invokes ``create_app()`` to get the app it serves.
 
-    :returns: The FastAPI app from :class:`ExecutorAdapter`'s
-        :meth:`build` method, with all routes from the harness
-        API subset wired up. The wrapped
+    :returns: The :class:`ExecutorAdapter` that drives the executor. The wrapped
         :class:`CodexExecutor` is constructed lazily on the
         first turn.
     """
-    adapter = ExecutorAdapter(executor_factory=_build_codex_executor)
-    return adapter.build()
+    return ExecutorAdapter(executor_factory=_build_codex_executor)

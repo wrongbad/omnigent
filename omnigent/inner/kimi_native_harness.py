@@ -25,11 +25,10 @@ approval surface, with Omnigent able to hard-deny.
 
 from __future__ import annotations
 
-from fastapi import FastAPI
-
 from omnigent.inner.executor import Executor
 from omnigent.inner.kimi_native_executor import KimiNativeExecutor
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 
 def _build_kimi_native_executor() -> Executor:
@@ -37,7 +36,6 @@ def _build_kimi_native_executor() -> Executor:
     return KimiNativeExecutor()
 
 
-def create_app() -> FastAPI:
-    """Build the kimi-native harness's FastAPI app (required entry point)."""
-    adapter = ExecutorAdapter(executor_factory=_build_kimi_native_executor)
-    return adapter.build()
+def create_app() -> HarnessApp:
+    """Build the kimi-native harness (required entry point)."""
+    return ExecutorAdapter(executor_factory=_build_kimi_native_executor)

@@ -79,9 +79,6 @@ _POLICY_ACTIONS = frozenset(
 _ALLOW_OPTION = "allow"
 _REJECT_OPTION = "reject"
 
-# What an interrupt's HTTP-style status means to the client.
-_INTERRUPT_OUTCOMES = {200: "already_finished", 204: "interrupted"}
-
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:16]}"
@@ -124,6 +121,8 @@ class _Turn:
         self.message_id: str | None = None
         self.thought_id: str | None = None
         self.compaction_id: str | None = None
+        self.open_calls: set[str] = set()  # tool calls reported as in progress
+        self.ended_calls: dict[str, JsonObject] = {}  # over, but not yet reported
         self.human_waits = 0
         self.requests: set[asyncio.Task[None]] = set()
         self.elicitations: dict[str, asyncio.Task[None]] = {}
@@ -309,14 +308,10 @@ class _AgentConnection:
     async def _interrupt(self) -> str:
         """Stop the running turn; how that went, in the extension's words."""
         try:
-            response = await self._harness._handle_interrupt_event()
-        except OmnigentError as exc:
-            if exc.code == ErrorCode.NOT_FOUND:
-                return "not_running"
-            raise
+            outcome = await self._harness.interrupt_turn()
         finally:
             self._drop_steers()  # the stopped turn takes nothing more
-        return _INTERRUPT_OUTCOMES.get(response.status_code, "failed")
+        return outcome.value if outcome is not None else "not_running"
 
     async def _prompt(self, params: JsonObject) -> JsonObject:
         prompt = params.get("prompt")
@@ -611,6 +606,9 @@ class _AgentConnection:
     def _report_outcome(
         self, turn: _Turn, event: CompletedEvent | FailedEvent | CancelledEvent
     ) -> None:
+        for update in turn.ended_calls.values():
+            update.setdefault("_meta", {}).setdefault(ext.META_TOOL, {})["hasOutput"] = False
+            self._update({**update, "status": "completed"})
         usage = event.response.usage
         if usage is not None and usage.context_tokens is not None:
             self._update({"sessionUpdate": "usage_update", "used": usage.context_tokens})
@@ -645,30 +643,29 @@ class _AgentConnection:
             if item.get("status") == "action_required":
                 self._track(turn, self._spawn(self._call_tool(turn, call_id, item)))
                 return
-            # Its end is reported with its output, so a completed call stays open here.
             update = _tool_update(
                 call_id, str(item.get("name") or ""), item.get("arguments"), "in_progress"
             )
             if agent := item.get("agent"):
                 update.setdefault("_meta", {}).setdefault(ext.META_TOOL, {})["agent"] = agent
+            if item.get("status") == "completed" and call_id not in turn.open_calls:
+                # First heard of as over: reported once, with its output.
+                turn.ended_calls[call_id] = update
+                return
+            # A call that was reported already ends with its output, so it stays open here.
+            turn.open_calls.add(call_id)
             self._update(update)
         elif item.get("type") == "function_call_output":
             output = item.get("output")
             text = output if isinstance(output, str) else json.dumps(output)
-            meta = (
-                {"_meta": {ext.META_TOOL: {"outputArguments": item["arguments"]}}}
-                if "arguments" in item
-                else {}
+            update = turn.ended_calls.pop(
+                call_id, {"sessionUpdate": "tool_call_update", "toolCallId": call_id}
             )
-            self._update(
-                {
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": call_id,
-                    "status": "completed",
-                    "content": [{"type": "content", "content": acp.text_block(text)}],
-                    **meta,
-                }
-            )
+            if "arguments" in item:
+                details = update.setdefault("_meta", {}).setdefault(ext.META_TOOL, {})
+                details["outputArguments"] = item["arguments"]
+            content = [{"type": "content", "content": acp.text_block(text)}]
+            self._update({**update, "status": "completed", "content": content})
         else:
             _logger.warning("no ACP update for a %r item", item.get("type"))
 

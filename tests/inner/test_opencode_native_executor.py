@@ -20,6 +20,7 @@ from omnigent.harnesses.opencode_native.bridge import (
 from omnigent.harnesses.opencode_native.client import OpenCodeClient
 from omnigent.inner.executor import ExecutorError, TurnComplete
 from omnigent.inner.opencode_native_executor import OpenCodeNativeExecutor
+from tests._helpers.acp import harness_client
 
 _PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="  # noqa: E501
 _PNG_DATA_URI = f"data:image/png;base64,{_PNG_B64}"
@@ -340,13 +341,12 @@ def test_capabilities(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert executor.supports_live_message_queue() is True
 
 
-def test_harness_create_app_builds_fastapi() -> None:
-    """The ``opencode-native`` harness module builds a FastAPI app (lazy executor)."""
-    from fastapi import FastAPI
-
+async def test_create_app_serves_the_harness() -> None:
+    """``create_app()`` builds without the vendor CLI, and answers over ACP."""
     from omnigent.inner.opencode_native_harness import create_app
 
-    assert isinstance(create_app(), FastAPI)
+    async with harness_client(create_app()) as (client, _):
+        assert (await client.get("/health")).status_code == 200
 
 
 def test_harness_executor_factory_builds_from_env(

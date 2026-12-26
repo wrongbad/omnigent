@@ -50,7 +50,7 @@ from tests.runner.helpers import NullServerClient
 async def test_native_shell_authorization_requires_server_transport(
     header: str | None, stream: bool
 ) -> None:
-    from omnigent.runtime.harnesses._scaffold import MessageEvent
+    from omnigent.acp.http_events import MessageEvent
 
     app, _pm, harness = _build_lifecycle_app()
     async with _runner_client(app) as client:
@@ -79,7 +79,7 @@ async def test_native_shell_authorization_requires_server_transport(
 
 @pytest.mark.asyncio
 async def test_native_shell_authorization_stays_with_each_buffered_message() -> None:
-    from omnigent.runtime.harnesses._scaffold import MessageEvent
+    from omnigent.acp.http_events import MessageEvent
 
     gate = asyncio.Event()
     app, _pm, harness = _build_native_app(gate)
@@ -122,7 +122,7 @@ async def test_native_shell_authorization_stays_with_each_buffered_message() -> 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("harness", ["claude-native", "codex-native"])
 async def test_native_input_identity_reaches_the_harness_request(harness: str) -> None:
-    from omnigent.runtime.harnesses._scaffold import MessageEvent
+    from omnigent.acp.http_events import MessageEvent
 
     hc = _ScriptedHarnessClient(
         [

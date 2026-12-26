@@ -100,8 +100,6 @@ import logging
 import os
 from pathlib import Path
 
-from fastapi import FastAPI
-
 from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
@@ -109,6 +107,7 @@ from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.native.permission_modes import claude_sdk_permission_mode
 from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 from omnigent.spec.types import RetryPolicy
 
 _logger = logging.getLogger(__name__)
@@ -241,7 +240,7 @@ def _build_claude_sdk_executor() -> Executor:
     turn. Heavyweight init (CLI discovery, eager Databricks
     credential resolution) happens at this point — operators
     see the failure surface as a startup error on the first
-    request, not at FastAPI app boot.
+    request, not at process start.
 
     :returns: A configured :class:`ClaudeSDKExecutor` instance.
     :raises OSError: If ``HARNESS_CLAUDE_SDK_GATEWAY`` is set
@@ -285,22 +284,19 @@ def _build_claude_sdk_executor() -> Executor:
     )
 
 
-def create_app() -> FastAPI:
+def create_app() -> HarnessApp:
     """
-    Build the claude-sdk harness's FastAPI app.
+    Build the claude-sdk harness.
 
     Required entry point per the harness contract — the runner
     imports this module (resolved from
     :data:`omnigent.runtime.harnesses._HARNESS_MODULES`) and
     invokes ``create_app()`` to get the app it serves.
 
-    :returns: The FastAPI app from :class:`ExecutorAdapter`'s
-        :meth:`build` method, with all routes from the harness
-        API subset wired up. The wrapped
+    :returns: The :class:`ExecutorAdapter` that drives the executor. The wrapped
         :class:`ClaudeSDKExecutor` is constructed lazily on the
         first turn.
     """
-    adapter = ExecutorAdapter(
+    return ExecutorAdapter(
         executor_factory=_build_claude_sdk_executor, executor_factory_on_thread=True
     )
-    return adapter.build()

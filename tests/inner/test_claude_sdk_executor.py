@@ -10248,6 +10248,7 @@ async def test_backlog_notice_is_transient_turn_context(tmp_path, monkeypatch) -
 async def test_parent_answer_reaches_sdk_question_hook(
     db_uri: str, failed_delivery: bool | str
 ) -> None:
+    from omnigent.acp.http_events import ApprovalEvent
     from omnigent.harness_plugins import harness_capabilities
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
@@ -10258,7 +10259,12 @@ async def test_parent_answer_reaches_sdk_question_hook(
 
     executor = ClaudeSDKExecutor()
     adapter = ExecutorAdapter(executor_factory=lambda: executor)
-    child_app = adapter.build()
+    turns: list[TurnContext] = []
+
+    def answer_child(answer: ApprovalEvent) -> None:
+        result = answer.to_elicitation_result()
+        assert turns[0]._complete_elicitation(answer.elicitation_id, result)
+
     assert harness_capabilities()["claude-sdk"].as_dict()["parent_answerable_questions"] is True
     answer_gate = asyncio.Event()
     answer_ack_gate = asyncio.Event()
@@ -10266,7 +10272,7 @@ async def test_parent_answer_reaches_sdk_question_hook(
     async with question_family(
         db_uri,
         "claude-sdk",
-        child_app=child_app,
+        answer_child=answer_child,
         answer_statuses=[503] if failed_delivery is True else [],
         answer_gate=answer_gate,
         answer_ack_gate=answer_ack_gate if failed_delivery == "resolved_before_ack" else None,
@@ -10274,9 +10280,9 @@ async def test_parent_answer_reaches_sdk_question_hook(
         if failed_delivery == "exception"
         else [],
     ) as family:
-        child_app.state.conversation_id = family.child_id
         queue = asyncio.Queue()
         turn = TurnContext("response", queue, asyncio.Event(), family.child_id)
+        turns.append(turn)
         adapter._current_ctx = turn
         adapter._in_flight[turn.response_id] = turn
         executor._ask_question_handler = adapter._stable_ask_question_handler

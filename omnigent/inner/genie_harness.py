@@ -33,8 +33,6 @@ import logging
 import os
 from pathlib import Path
 
-from fastapi import FastAPI
-
 from omnigent.harness_startup_config import resolve_harness_path
 from omnigent.inner.codex_harness import _parse_truthy
 from omnigent.inner.datamodel import OSEnvSpec
@@ -47,6 +45,7 @@ from omnigent.native.permission_modes import (
 )
 from omnigent.runner.identity import EXECUTION_SOURCE_ENV_VAR
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 from omnigent.spec.types import RetryPolicy
 
 _logger = logging.getLogger(__name__)
@@ -170,7 +169,6 @@ def _materialize_genie_agent_spec(tmpdir: Path) -> Path:
     return yaml_path
 
 
-def create_app() -> FastAPI:
-    """Build the genie harness's FastAPI app (see the codex wrap's ``create_app``)."""
-    adapter = ExecutorAdapter(executor_factory=_build_genie_executor)
-    return adapter.build()
+def create_app() -> HarnessApp:
+    """Build the genie harness (see the codex wrap's ``create_app``)."""
+    return ExecutorAdapter(executor_factory=_build_genie_executor)

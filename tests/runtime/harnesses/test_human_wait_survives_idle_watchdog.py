@@ -95,10 +95,19 @@ async def _stream_iter(response: httpx.Response) -> AsyncIterator[_ParsedSSEEven
             yield _ParsedSSEEvent(event=event_name, data=data_payload)
 
 
-def _make_side_client(socket_path: str) -> httpx.AsyncClient:
+def _make_side_client(manager: HarnessProcessManager, conv_id: str) -> httpx.AsyncClient:
+    """The runner's client again, for a request made while a turn streams.
+
+    Closing it leaves the manager's client, whose connection it shares, open.
+    """
+    client = manager.registered_client(conv_id)
+    assert client is not None
+
+    async def forward(request: httpx.Request) -> httpx.Response:
+        return await client._transport.handle_async_request(request)
+
     return httpx.AsyncClient(
-        transport=httpx.AsyncHTTPTransport(uds=socket_path),
-        base_url="http://harness.local",
+        transport=httpx.MockTransport(forward), base_url="http://harness.local"
     )
 
 
@@ -275,7 +284,7 @@ async def test_heartbeat_resets_watchdog_while_elicitation_pending(
     """
     conv_id = "conv_hw_elicit_wd"
     stream_client = await manager.get_client(conv_id, _TEST_HARNESS_NAME)
-    side_client = _make_side_client(str(manager.socket_path(conv_id)))
+    side_client = _make_side_client(manager, conv_id)
     body = {"type": "message", "role": "user", "model": "test-agent", "content": []}
     events: list[_ParsedSSEEvent] = []
 
@@ -364,7 +373,7 @@ async def test_elicit_counter_brackets_the_pending_wait(
     """
     conv_id = "conv_hw_counter"
     stream_client = await manager.get_client(conv_id, _TEST_HARNESS_NAME)
-    side_client = _make_side_client(str(manager.socket_path(conv_id)))
+    side_client = _make_side_client(manager, conv_id)
     body = {"type": "message", "role": "user", "model": "test-agent", "content": []}
     events: list[_ParsedSSEEvent] = []
 

@@ -30,7 +30,7 @@ import json
 import os
 import shutil
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -114,26 +114,19 @@ async def _stream_iter(
             yield _ParsedSSEEvent(event=event_name, data=data_payload)
 
 
-def _make_side_client(socket_path: str) -> httpx.AsyncClient:
-    """
-    Build a SEPARATE httpx client bound to the same Unix socket.
+def _make_side_client(manager: HarnessProcessManager, conv_id: str) -> httpx.AsyncClient:
+    """The runner's client again, for a request made while a turn streams.
 
-    Tests that need to issue a ``tool_result`` / ``interrupt`` /
-    ``approval`` event concurrently with an open streaming
-    response use this so the second request gets its own TCP
-    connection — sharing one client across both ends of the
-    simulated round-trip can block the second request behind the
-    first's keepalive connection (the symptom is a httpx.ReadError
-    on the streaming side mid-test).
-
-    :param socket_path: Absolute Unix socket path the harness
-        bound, fetched via :meth:`HarnessProcessManager.socket_path`.
-    :returns: An :class:`httpx.AsyncClient` ready to issue
-        side-channel requests.
+    Closing it leaves the manager's client, whose connection it shares, open.
     """
+    client = manager.registered_client(conv_id)
+    assert client is not None
+
+    async def forward(request: httpx.Request) -> httpx.Response:
+        return await client._transport.handle_async_request(request)
+
     return httpx.AsyncClient(
-        transport=httpx.AsyncHTTPTransport(uds=socket_path),
-        base_url="http://harness.local",
+        transport=httpx.MockTransport(forward), base_url="http://harness.local"
     )
 
 
@@ -145,7 +138,7 @@ async def test_stale_continuation_without_model_is_rejected() -> None:
     )
 
     with pytest.raises(OmnigentError, match="model is required"):
-        await HarnessApp()._start_or_inject_turn(request)
+        await HarnessApp().begin_turn(request)
 
 
 @pytest.mark.asyncio
@@ -157,16 +150,16 @@ async def test_disconnect_during_initial_envelope_releases_turn(initial_frames: 
 
     app = App()
     request = CreateResponseRequest(model="test-agent", input="hello")
-    response = await app._start_or_inject_turn(request)
-    assert isinstance(response.body_iterator, AsyncGenerator)
-    async with contextlib.aclosing(response.body_iterator) as stream:
+    ctx = await app.begin_turn(request)
+    assert ctx is not None
+    async with contextlib.aclosing(app.turn_events(request, ctx, "test-agent")) as events:
         for _ in range(initial_frames):
-            await anext(stream)
+            await anext(events)
 
-    followup = await app._start_or_inject_turn(request)
-    assert followup.status_code == 200
-    frames = [frame async for frame in followup.body_iterator]
-    assert b"event: response.completed" in frames[-1]
+    followup = await app.begin_turn(request)
+    assert followup is not None
+    types = [event.type async for event in app.turn_events(request, followup, "test-agent")]
+    assert types[-1] == "response.completed"
     assert not app._in_flight
 
 
@@ -195,8 +188,8 @@ async def test_turn_end_freezes_gc_once_only_when_armed(monkeypatch: pytest.Monk
     async def _turn(outcome: str, terminal: str = "response.completed") -> list[str]:
         outcomes.append(outcome)
         ctx = TurnContext(f"resp_{len(gc_calls)}", asyncio.Queue(), asyncio.Event())
-        frames = [frame async for frame in app._stream_turn(request, ctx, model="test-agent")]
-        assert f"event: {terminal}".encode() in frames[-1]
+        types = [event.type async for event in app.turn_events(request, ctx, "test-agent")]
+        assert types[-1] == terminal
         return gc_calls[:]
 
     assert await _turn("ok") == []  # an embedding process never arms it
@@ -1208,7 +1201,7 @@ async def test_session_tool_result_event_resolves_parked_dispatch(
     """
     conv_id = "conv_session_tool"
     stream_client = await manager.get_client(conv_id, _TEST_HARNESS_NAME)
-    side_client = _make_side_client(str(manager.socket_path(conv_id)))
+    side_client = _make_side_client(manager, conv_id)
     events: list[_ParsedSSEEvent] = []
     start_body = {
         "type": "message",
@@ -1277,7 +1270,7 @@ async def test_session_tool_result_over_cap_streams_truncated_but_returns_full(
     """
     conv_id = "conv_session_tool_cap"
     stream_client = await manager.get_client(conv_id, _TEST_HARNESS_NAME)
-    side_client = _make_side_client(str(manager.socket_path(conv_id)))
+    side_client = _make_side_client(manager, conv_id)
     # 2 MiB — comfortably over the 1 MiB cap so truncation is unambiguous.
     big_output = "x" * (2 * 1024 * 1024)
     start_body = {"type": "message", "role": "user", "model": "test-agent", "content": []}
@@ -1356,7 +1349,7 @@ async def test_session_tool_result_event_404s_on_conversation_id_mismatch(
     """
     conv_id = "conv_session_patch_mismatch"
     stream_client = await manager.get_client(conv_id, _TEST_HARNESS_NAME)
-    side_client = _make_side_client(str(manager.socket_path(conv_id)))
+    side_client = _make_side_client(manager, conv_id)
     start_body = {
         "type": "message",
         "role": "user",
@@ -1414,7 +1407,7 @@ async def test_session_interrupt_event_cancels_in_flight_turn(
     """
     conv_id = "conv_session_cancel"
     stream_client = await manager.get_client(conv_id, _TEST_HARNESS_NAME)
-    side_client = _make_side_client(str(manager.socket_path(conv_id)))
+    side_client = _make_side_client(manager, conv_id)
     events: list[_ParsedSSEEvent] = []
     start_body = {
         "type": "message",
@@ -1500,7 +1493,7 @@ async def test_session_approval_event_resolves_elicitation(
     """
     conv_id = "conv_session_elicit"
     stream_client = await manager.get_client(conv_id, _TEST_HARNESS_NAME)
-    side_client = _make_side_client(str(manager.socket_path(conv_id)))
+    side_client = _make_side_client(manager, conv_id)
     events: list[_ParsedSSEEvent] = []
     start_body = {
         "type": "message",
@@ -1549,7 +1542,7 @@ async def test_session_approval_event_404s_on_conversation_id_mismatch(
     """
     conv_id = "conv_session_elicit_mismatch"
     stream_client = await manager.get_client(conv_id, _TEST_HARNESS_NAME)
-    side_client = _make_side_client(str(manager.socket_path(conv_id)))
+    side_client = _make_side_client(manager, conv_id)
     start_body = {
         "type": "message",
         "role": "user",
@@ -1607,7 +1600,7 @@ async def test_session_message_event_without_previous_response_id_injects_active
     """
     conv_id = "conv_session_native_inject"
     stream_client = await manager.get_client(conv_id, _TEST_HARNESS_NAME)
-    side_client = _make_side_client(str(manager.socket_path(conv_id)))
+    side_client = _make_side_client(manager, conv_id)
     events: list[_ParsedSSEEvent] = []
     start_body = {
         "type": "message",
@@ -1657,15 +1650,15 @@ async def test_interrupt_then_message_without_prev_id_starts_fresh_turn(
 
     Production bug: the follow-up was injected into the just-cancelled turn —
     whose session is mid-teardown — resuming the abandoned generation and
-    leaving the agent one message behind. ``_handle_interrupt_event`` now clears
+    leaving the agent one message behind. ``interrupt_turn`` clears
     ``_active_turn_ctx``, so a follow-up with no ``previous_response_id`` must
     start a new turn (HTTP 200 stream with its own ``response.created``), NOT a
     204 in-band injection into the dying turn.
     """
     conv_id = "conv_interrupt_fresh"
     stream_client = await manager.get_client(conv_id, _TEST_HARNESS_NAME)
-    side_client = _make_side_client(str(manager.socket_path(conv_id)))
-    followup_client = _make_side_client(str(manager.socket_path(conv_id)))
+    side_client = _make_side_client(manager, conv_id)
+    followup_client = _make_side_client(manager, conv_id)
     start_body = {"type": "message", "role": "user", "model": "test-agent", "content": []}
     followup_body = {
         "type": "message",
@@ -1727,9 +1720,9 @@ async def test_steer_after_interrupt_does_not_start_a_stray_turn(
     """
     conv_id = "conv_steer_after_interrupt"
     stream_client = await manager.get_client(conv_id, _TEST_HARNESS_NAME)
-    side_client = _make_side_client(str(manager.socket_path(conv_id)))
-    steer_client = _make_side_client(str(manager.socket_path(conv_id)))
-    next_client = _make_side_client(str(manager.socket_path(conv_id)))
+    side_client = _make_side_client(manager, conv_id)
+    steer_client = _make_side_client(manager, conv_id)
+    next_client = _make_side_client(manager, conv_id)
     start_body = {"type": "message", "role": "user", "model": "test-agent", "content": []}
     followup = [{"type": "input_text", "text": "say hi"}]
     steer_body = {**start_body, "content": followup, "injection_id": "inj_after_interrupt"}
@@ -1777,7 +1770,7 @@ async def test_steer_with_injection_id_injects_live_turn(
     """A runner steer (``injection_id`` set) still injects into a live turn."""
     conv_id = "conv_steer_live_turn"
     stream_client = await manager.get_client(conv_id, _TEST_HARNESS_NAME)
-    side_client = _make_side_client(str(manager.socket_path(conv_id)))
+    side_client = _make_side_client(manager, conv_id)
     start_body = {"type": "message", "role": "user", "model": "test-agent", "content": []}
     steer_body = {
         **start_body,
@@ -1817,8 +1810,8 @@ async def test_interrupt_then_message_with_prev_id_starts_fresh_turn(
     """
     conv_id = "conv_interrupt_fresh_previd"
     stream_client = await manager.get_client(conv_id, _TEST_HARNESS_NAME)
-    side_client = _make_side_client(str(manager.socket_path(conv_id)))
-    followup_client = _make_side_client(str(manager.socket_path(conv_id)))
+    side_client = _make_side_client(manager, conv_id)
+    followup_client = _make_side_client(manager, conv_id)
     start_body = {"type": "message", "role": "user", "model": "test-agent", "content": []}
     followup_status: int | None = None
     followup_events: list[_ParsedSSEEvent] = []
@@ -1884,7 +1877,7 @@ async def test_session_message_event_in_band_injection(
     """
     conv_id = "conv_session_inject"
     stream_client = await manager.get_client(conv_id, _TEST_HARNESS_NAME)
-    side_client = _make_side_client(str(manager.socket_path(conv_id)))
+    side_client = _make_side_client(manager, conv_id)
     events: list[_ParsedSSEEvent] = []
     start_body = {
         "type": "message",

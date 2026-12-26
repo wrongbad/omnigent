@@ -45,13 +45,12 @@ import logging
 import os
 from pathlib import Path
 
-from fastapi import FastAPI
-
 from omnigent.inner.cursor_executor import CursorExecutor
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 _logger = logging.getLogger(__name__)
 
@@ -118,7 +117,6 @@ def _build_cursor_executor() -> Executor:
     )
 
 
-def create_app() -> FastAPI:
-    """Build the cursor harness's FastAPI app (required entry point)."""
-    adapter = ExecutorAdapter(executor_factory=_build_cursor_executor, harness_label="Cursor")
-    return adapter.build()
+def create_app() -> HarnessApp:
+    """Build the cursor harness (required entry point)."""
+    return ExecutorAdapter(executor_factory=_build_cursor_executor, harness_label="Cursor")

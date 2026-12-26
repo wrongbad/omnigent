@@ -145,7 +145,9 @@ async def harness_client(
     """The runner's client of *harness*, served over ACP v2 as its process would."""
     agent = HarnessAgent(harness, conversation_id, auth_token=auth_token)
     async with agent_client(
-        agent.serve, conversation_id, auth_token=client_token or auth_token
+        agent.serve,
+        conversation_id,
+        auth_token=auth_token if client_token is None else client_token,
     ) as opened:
         yield opened
 

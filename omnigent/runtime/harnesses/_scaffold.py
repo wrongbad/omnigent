@@ -4,33 +4,24 @@ inherits.
 
 The scaffold owns the boilerplate every harness needs:
 
-- A FastAPI app exposing the harness API subset
-  (POST /v1/sessions/{conversation_id}/events for the discriminated
-  downward-event surface, GET /health). See
-  ``designs/SERVER_HARNESS_CONTRACT.md`` §The Harness API Subset
-  and ``designs/session_rearchitecture.md`` §3.
-- Per-turn in-memory state: dicts of Futures the event handlers
-  resolve when a ``tool_result`` event (tool output) or
-  ``approval`` event (elicitation reply) arrives. Layer 2
-  (per-turn) and Layer 3 (per-tool-dispatch) bookkeeping per
-  §Harness in-memory state.
+- Per-turn in-memory state: dicts of Futures that resolve when a tool
+  output, an elicitation reply or a policy verdict arrives.
 - Heartbeat emitter at :data:`_HEARTBEAT_INTERVAL_S` cadence.
-- Cancellation event set by an ``interrupt`` event — the
+- Cancellation event set by an interrupt — the
   per-harness ``run_turn`` should poll it before each LLM
   iteration / native tool call.
-- In-band routing for steering: a ``message`` event with
-  ``previous_response_id`` matching the in-flight turn becomes
-  an injection rather than starting a new turn (also covers
-  async function-call completions).
-- Graceful SIGTERM / SIGINT handling: cancel the in-flight turn,
-  drain pending tool results for a short grace window, then shut
-  down the FastAPI app.
+- In-band routing for steering: a message that arrives while a turn is
+  running becomes an injection rather than starting a new turn.
+- Watchdogs, one bounded retry of a wedged turn, and the terminal event.
+- Shutdown: cancel the in-flight turn, and drain for a short grace window.
 
-A subclass implements just two things: an ``async def run_turn(
+It knows no transport. :mod:`omnigent.acp.agent` serves it to the runner
+over the Agent Client Protocol.
+
+A subclass implements just one thing: an ``async def run_turn(
 request, ctx) -> None`` method that runs the LLM-tool loop using
-``ctx`` to interact with upstream, and a ``create_app()``-style
-free function that instantiates the subclass and returns its
-FastAPI app for the runner to serve.
+``ctx`` to interact with upstream. A harness module's ``create_app()``
+returns the instance for the harness process to serve.
 """
 
 from __future__ import annotations
@@ -38,22 +29,19 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
-import hmac
 import logging
 import os
 import time
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, FastAPI, Request, Response, status
-from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
-
+from omnigent.acp.turns import HarnessCompletedEvent, HarnessFailedEvent
 from omnigent.errors import ErrorCode, HarnessTransportClosedError, OmnigentError
 from omnigent.inner.executor import (
     ExecutorRuntimeConnection,
+    InterruptOutcome,
     LiveMcpHarnessNotRunning,
     LiveMcpReconnectRefused,
     LiveMcpServerStatus,
@@ -64,14 +52,12 @@ from omnigent.native import _native_forwarder_health as native_forwarder_health
 from omnigent.policies.types import FAIL_CLOSED_PHASES, fails_closed
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.server.schemas import (
-    CompletedEvent,
     CreatedEvent,
     CreateResponseRequest,
     ElicitationRequestEvent,
     ElicitationRequestParams,
     ElicitationResolvedEvent,
     ElicitationResult,
-    FailedEvent,
     HarnessStreamEvent,
     HeartbeatEvent,
     InProgressEvent,
@@ -84,24 +70,13 @@ from omnigent.server.schemas import (
     Usage,
 )
 
+if TYPE_CHECKING:
+    from omnigent.acp.agent import HarnessAgent
+
 _logger = logging.getLogger(__name__)
 
 
-class _HarnessCompletedEvent(CompletedEvent):
-    """Optional internal acceptance receipt, consumed by the runner."""
-
-    native_acceptance: NativeTurnAcceptance | None = None
-    framework_context_injected: bool | None = None
-    framework_context_ids: list[str] | None = None
-
-
-class _HarnessFailedEvent(FailedEvent):
-    """Preserve context insertion acknowledged before a later input failure."""
-
-    framework_context_injected: bool | None = None
-
-
-# Cadence for ``response.heartbeat`` SSE events while a turn is
+# Cadence for ``response.heartbeat`` events while a turn is
 # streaming. Matches the existing Omnigent cadence at
 # ``omnigent/runtime/workflow.py:3732`` — 15 seconds is short
 # enough that ~3 missed intervals (45s) is a reasonable
@@ -109,8 +84,8 @@ class _HarnessFailedEvent(FailedEvent):
 # per-process emit overhead is negligible.
 _HEARTBEAT_INTERVAL_S = 15.0
 
-# Grace period between SIGTERM / SIGINT arrival and the FastAPI
-# app exiting. Long enough to let a well-behaved harness flush
+# Grace period between SIGTERM / SIGINT arrival and the process
+# exiting. Long enough to let a well-behaved harness flush
 # pending responses + close the SDK session cleanly; short enough
 # that a wedged subprocess doesn't block process-manager release
 # (which has its own SIGKILL escalation at
@@ -231,226 +206,13 @@ class PolicyVerdictPayload:
     data: dict[str, Any] | None = None
 
 
-# ── Inbound event schemas (POST /v1/sessions/{id}/events) ─────────
-#
-# The session-keyed surface collapses the four turn-keyed routes
-# (start turn / cancel / PATCH tool_results / elicitation reply)
-# into a single ``POST /v1/sessions/{conversation_id}/events``
-# endpoint discriminated by the body's ``type`` field. Wire shapes
-# match ``designs/session_rearchitecture.md`` §3 "Event types and
-# direction" — the downward (client → server → runner → harness)
-# block. Carrying these as a Pydantic discriminated union gives
-# fail-loud rejection of unknown types (422) and per-variant field
-# validation in one place.
-
-
-class MessageEvent(BaseModel):
-    """
-    Downward ``message`` event — start a new turn or steer an in-flight one.
-
-    A ``message`` arriving while no turn is in flight starts a fresh
-    turn (the scaffold allocates a ``response_id`` and runs
-    ``run_turn``). A ``message`` arriving while a turn is in flight
-    is enqueued onto that turn's injection queue (the harness
-    delivers it to ``run_turn`` via :meth:`TurnContext.next_injection`).
-    The harness has at most one in-flight turn per conversation, so
-    no explicit turn id is needed on the wire.
-
-    Extra fields are accepted (``model_config = extra="allow"``) so
-    the runner can pass through optional knobs that
-    :class:`CreateResponseRequest` understands (``instructions``,
-    ``conversation``, ``reasoning``, ``context_management``,
-    ``tools``, ignored-but-tolerated controls like ``temperature``)
-    without forcing this schema to mirror every field individually.
-
-    :param type: Event discriminator; always ``"message"``.
-    :param role: Always ``"user"`` for downward messages — assistant
-        messages flow upward via the runner→server persistence
-        channel, not through this endpoint. Constrained at the
-        type level so a stray ``role: "assistant"`` POST fails 422
-        rather than silently starting a turn with bad provenance.
-    :param content: The message body. Either a plain string
-        shorthand (converted to a single ``input_text`` block on
-        the way to ``run_turn``) or a list of content blocks,
-        e.g. ``[{"type": "input_text", "text": "Hello"}]``.
-    :param model: Agent name to invoke, e.g. ``"research-agent"``.
-        Threaded into the synthesized :class:`CreateResponseRequest`
-        so the initial / terminal :class:`ResponseObject` carries
-        a real model identifier (no empty-string sentinel per the
-        project's anti-pattern checklist).
-    :param previous_response_id: Optional id of the prior response
-        in the conversation thread. The scaffold today uses a
-        match against the in-flight ``response_id`` as the
-        injection signal; passing it here keeps that path open
-        during the migration window. Spec long-term: any
-        ``message`` while a turn is in flight is steering, no
-        explicit correlation id needed — once all callers stop
-        sending it, this field can be dropped.
-    """
-
-    type: Literal["message"]
-    role: Literal["user"]
-    content: str | list[dict[str, Any]]
-    model: str
-    previous_response_id: str | None = None
-    # Allow runner-side passthrough of CreateResponseRequest fields
-    # (instructions, conversation, reasoning, context_management,
-    # tools, plus the ignored-but-tolerated controls). Forwarded
-    # verbatim into the synthesized CreateResponseRequest by
-    # :meth:`MessageEvent.to_create_request`.
-    model_config = ConfigDict(extra="allow")
-
-    def to_create_request(self) -> CreateResponseRequest:
-        """
-        Synthesize a :class:`CreateResponseRequest` from this event.
-
-        Maps ``content`` → ``input`` and forwards every extra field
-        verbatim. Used by the scaffold's ``/events`` handler to
-        adapt the wire shape onto :meth:`HarnessApp._start_or_inject_turn`.
-
-        :returns: A populated :class:`CreateResponseRequest` ready
-            to hand off to :meth:`HarnessApp._start_or_inject_turn`.
-        """
-        # ``model_dump`` includes extras; rename ``content`` →
-        # ``input`` and drop the discriminator + role fields the
-        # legacy schema doesn't carry.
-        payload = self.model_dump()
-        payload.pop("type", None)
-        payload.pop("role", None)
-        payload["input"] = payload.pop("content")
-        return CreateResponseRequest(**payload)
-
-
-class InterruptEvent(BaseModel):
-    """
-    Downward ``interrupt`` event — cancel the in-flight turn.
-
-    The harness has at most one in-flight turn per conversation
-    so no turn id is needed on the wire — the scaffold cancels
-    every entry in :attr:`HarnessApp._in_flight`. If no turn is
-    in flight, the route 404s — fail loud rather than silently
-    accept a no-op cancel so a stray interrupt after a turn ended
-    surfaces as an obvious operator error.
-
-    :param type: Event discriminator; always ``"interrupt"``.
-    """
-
-    type: Literal["interrupt"]
-
-
-class ToolResultEvent(BaseModel):
-    """
-    Downward ``tool_result`` event — deliver a server-dispatched
-    tool's output back to the parked turn.
-
-    Resolves the parked Future on the in-flight turn whose
-    ``call_id`` matches. Stale ids silently no-op — submit
-    results, apply what you can — so benign races (turn
-    cancelled mid-event, Future already resolved on a different
-    path) don't surface as hard failures upstream.
-
-    :param type: Event discriminator; always ``"tool_result"``.
-    :param call_id: The tool call id that this result corresponds
-        to, e.g. ``"call_abc123"``. Must match an outstanding
-        :meth:`TurnContext.dispatch_tool` Future.
-    :param output: The tool's stringified output, e.g.
-        ``'["paper1.pdf"]'``.
-    """
-
-    type: Literal["tool_result"]
-    call_id: str
-    output: str
-
-
-class ApprovalEvent(BaseModel):
-    """
-    Downward ``approval`` event — reply to an outstanding
-    elicitation.
-
-    Resolves the parked Future on whichever in-flight turn
-    registered the elicitation. Single-shot — an unknown
-    ``elicitation_id`` is a hard 404 because the URL path's
-    correlation token must match an outstanding elicitation.
-
-    Wire shape mirrors MCP's ``elicitation/create`` response per
-    Principle 8 — same ``action`` + ``content`` fields as
-    :class:`ElicitationResult`.
-
-    :param type: Event discriminator; always ``"approval"``.
-    :param elicitation_id: Correlation id from the prior
-        ``approval_required`` upward event,
-        e.g. ``"elicit_abc123"``.
-    :param action: User action per MCP semantics.
-        ``"accept"`` = approved, ``"decline"`` = explicit refusal,
-        ``"cancel"`` = dismissed.
-    :param content: Optional form data when ``action == "accept"``
-        and the prompt requested fields. Values restricted to JSON
-        scalars and string lists, mirroring MCP.
-    """
-
-    type: Literal["approval"]
-    elicitation_id: str
-    action: Literal["accept", "decline", "cancel"]
-    content: dict[str, str | int | float | bool | list[str] | None] | None = None
-
-    def to_elicitation_result(self) -> ElicitationResult:
-        """
-        Adapt this event onto the legacy :class:`ElicitationResult`.
-
-        :returns: An :class:`ElicitationResult` with the same
-            ``action`` / ``content`` so
-            :meth:`HarnessApp._resolve_elicitation` can resolve
-            the parked Future.
-        """
-        return ElicitationResult(action=self.action, content=self.content)
-
-
-class PolicyVerdictEvent(BaseModel):
-    """
-    Downward ``policy_verdict`` event — deliver a policy evaluation
-    result back to the parked turn.
-
-    Resolves the parked Future on whichever in-flight turn has a
-    matching ``evaluation_id``. Stale ids silently no-op — same
-    semantics as :class:`ToolResultEvent`.
-
-    :param type: Event discriminator; always ``"policy_verdict"``.
-    :param evaluation_id: Correlation id from the prior
-        ``policy_evaluation.requested`` upward event,
-        e.g. ``"poleval_abc123"``.
-    :param action: Proto-style verdict string, e.g.
-        ``"POLICY_ACTION_ALLOW"`` or ``"POLICY_ACTION_DENY"``.
-    :param reason: Human-readable reason from the policy engine,
-        e.g. ``"Denied by cost-limit policy"``. ``None`` on ALLOW.
-    :param data: Optional data dict from content-rewriting
-        policies. ``None`` when the policy does not rewrite.
-    """
-
-    type: Literal["policy_verdict"]
-    evaluation_id: str
-    action: str
-    reason: str | None = None
-    data: dict[str, Any] | None = None
-
-
-# Discriminated union of every downward event the harness accepts on
-# ``POST /v1/sessions/{conversation_id}/events``. FastAPI / Pydantic
-# v2 dispatches by the ``type`` field at request-validation time;
-# unknown values raise 422 (fail-loud per
-# ``designs/DESIGN_PRINCIPLES.md``).
-InboundEventRequest = Annotated[
-    MessageEvent | InterruptEvent | ToolResultEvent | ApprovalEvent | PolicyVerdictEvent,
-    Field(discriminator="type"),
-]
-
-
 class TurnContext:
     """
     Per-turn interaction surface the scaffold hands to ``run_turn``.
 
     The subclass uses ``ctx`` to:
 
-    - Push SSE events upstream (``ctx.emit(event)``).
+    - Push events upstream (``ctx.emit(event)``).
     - Park on a tool dispatch (``await ctx.dispatch_tool(...)``).
     - Park on an elicitation (``await ctx.elicit(...)``).
     - Poll for cancellation (``ctx.cancelled.is_set()``).
@@ -463,7 +225,7 @@ class TurnContext:
     in-memory state hierarchy).
 
     :param response_id: Server-allocated id for this turn,
-        e.g. ``"resp_abc123"``. Surfaced on the SSE
+        e.g. ``"resp_abc123"``. Surfaced on the
         ``response.created`` envelope so Omnigent can correlate
         replays / heartbeat-event-seq tracking.
     :param session_id: Omnigent session validated by the API path, independent of telemetry.
@@ -517,7 +279,7 @@ class TurnContext:
         # Provider-reported token usage for this turn, set by the
         # subclass (e.g. ExecutorAdapter) when it observes a
         # TurnComplete with usage data. Read by _build_terminal_event
-        # to populate the usage field on the response.completed SSE.
+        # to populate the usage field on response.completed.
         # ``None`` when the inner executor does not report usage.
         self.provider_usage: dict[str, Any] | None = None
         self.runtime_connection: ExecutorRuntimeConnection | None = None
@@ -540,7 +302,7 @@ class TurnContext:
 
     def emit(self, event: HarnessStreamEvent) -> None:
         """
-        Push an SSE event upstream.
+        Push an event upstream.
 
         Non-blocking. The event lands on the per-turn queue the
         streaming response is consuming. Producers leave
@@ -759,7 +521,7 @@ class TurnContext:
         """
         Emit a policy evaluation request and park until the verdict.
 
-        Surfaces a ``policy_evaluation.requested`` SSE event; the
+        Surfaces a ``policy_evaluation.requested`` event; the
         runner intercepts it, evaluates the policy via the AP
         server's ``POST /sessions/{id}/policies/evaluate``, and
         posts the verdict back as a ``policy_verdict`` inbound
@@ -897,16 +659,6 @@ def _live_mcp_body(statuses: list[LiveMcpServerStatus] | None) -> dict[str, Any]
     }
 
 
-async def _live_mcp_server_name(request: Request) -> str | None:
-    """The non-empty ``name`` string in a JSON request body, else ``None``."""
-    try:
-        body = await request.json()
-    except ValueError:
-        return None
-    name = body.get("name") if isinstance(body, dict) else None
-    return name if isinstance(name, str) and name.strip() else None
-
-
 def _live_mcp_detail(exc: BaseException) -> str:
     return str(exc).strip()[:_LIVE_MCP_DETAIL_MAX_CHARS]
 
@@ -916,7 +668,7 @@ def _live_mcp_failure(status_code: int, error: str) -> dict[str, Any]:
 
 
 def _live_mcp_unsupported() -> dict[str, Any]:
-    result = _live_mcp_failure(status.HTTP_404_NOT_FOUND, "unsupported")
+    result = _live_mcp_failure(404, "unsupported")
     result["body"]["detail"] = "This harness does not report MCP status."
     return result
 
@@ -926,33 +678,24 @@ class HarnessApp:
     Base class for harness wraps. Subclasses implement
     :meth:`run_turn`.
 
-    Use the class as a context manager around a harness wrap's
-    ``create_app()`` factory:
-
     .. code-block:: python
 
-        class MyHarnessApp(HarnessApp):
+        class MyHarness(HarnessApp):
             async def run_turn(self, request: CreateResponseRequest, ctx: TurnContext) -> None:
                 ctx.emit(OutputTextDeltaEvent(type="response.output_text.delta", delta="hi"))
 
 
-        def create_app() -> FastAPI:
-            return MyHarnessApp().build()
+        def create_app() -> HarnessApp:
+            return MyHarness()
 
     The scaffold owns:
 
-    - The FastAPI app (built by :meth:`build`).
-    - Per-turn :class:`TurnContext` allocation + lifecycle.
-    - SSE streaming of events the subclass emits.
+    - Per-turn :class:`TurnContext` allocation + lifecycle (:meth:`begin_turn`,
+      :meth:`turn_events`).
     - Heartbeat emission at :data:`_HEARTBEAT_INTERVAL_S` cadence.
-    - Discriminated /events handler that resolves the right
-      pending Futures on the right :class:`TurnContext` for
-      ``tool_result``, ``approval``, and ``interrupt`` variants.
-    - In-band injection routing: a ``message`` event with
-      ``previous_response_id`` matching the in-flight turn
-      enqueues onto that turn's injection queue rather than
-      starting a new turn.
-    - Graceful SIGTERM / SIGINT shutdown.
+    - In-band injection routing: a message that arrives while a turn is running
+      enqueues onto that turn's injection queue rather than starting a new turn.
+    - Interrupts (:meth:`interrupt_turn`) and :meth:`shutdown`.
 
     The subclass owns:
 
@@ -965,8 +708,8 @@ class HarnessApp:
     def __init__(self) -> None:
         # In-flight turns keyed by ``response_id``. Single-entry in
         # practice (AP enforces one in-flight turn per conversation
-        # at its REST boundary), but stored as a dict so the route
-        # handlers can look up by id without assuming uniqueness.
+        # at its REST boundary), but an interrupted turn can still be
+        # unwinding when the next one starts.
         self._in_flight: dict[str, TurnContext] = {}
         # The currently active turn context, or ``None`` when idle.
         # Set under ``_lock`` when a turn starts, cleared
@@ -976,18 +719,14 @@ class HarnessApp:
         # steering, not a new turn.
         self._active_turn_ctx: TurnContext | None = None
         # Lock for ``_in_flight`` / ``_active_turn_ctx`` mutations —
-        # route handlers run concurrently in FastAPI's event loop.
+        # requests are handled concurrently.
         self._lock = asyncio.Lock()
-        # Set by graceful-shutdown signal handlers; checked by the
-        # ``message`` /events handler to refuse new turns once
-        # shutdown started.
+        # Set by :meth:`shutdown`; new turns are refused from then on.
         self._shutting_down = asyncio.Event()
 
     async def on_shutdown(self) -> None:
         """
-        Subclass hook invoked during lifespan teardown.
-
-        Called from ``_lifespan``'s ``finally`` block after
+        Subclass hook invoked by :meth:`shutdown`, after
         in-flight turns have been cancelled but before the
         drain grace period. Subclasses (e.g.
         :class:`ExecutorAdapter`) override this to close inner
@@ -1024,7 +763,7 @@ class HarnessApp:
         Per-harness turn execution.
 
         Subclasses MUST override. The scaffold has already wired
-        up the SSE response, allocated ``response_id``, and
+        up the event stream, allocated ``response_id``, and
         constructed ``ctx``. The subclass's job is to run the
         LLM-tool loop using ``ctx.emit`` for events,
         ``ctx.dispatch_tool`` / ``ctx.elicit`` for round-trips,
@@ -1082,101 +821,19 @@ class HarnessApp:
 
         return ErrorDetail(code=type(exception).__name__, message=str(exception))
 
-    def build(self) -> FastAPI:
-        """
-        Build the FastAPI app exposing the harness API subset.
+    def acp_agent(
+        self, conversation_id: str, *, name: str, auth_token: str | None = None
+    ) -> HarnessAgent:
+        """This harness as the ACP v2 agent its process serves."""
+        from omnigent.acp.agent import HarnessAgent
 
-        Mounts:
+        return HarnessAgent(self, conversation_id, name=name, auth_token=auth_token)
 
-        - ``GET /health`` (liveness probe — at root, NOT /v1).
-        - ``POST /v1/sessions/{conversation_id}/events`` —
-          discriminated downward-event endpoint per
-          ``designs/session_rearchitecture.md`` §3. The body's
-          ``type`` field selects the variant (``message`` /
-          ``interrupt`` / ``tool_result`` / ``approval``); FastAPI
-          / Pydantic rejects unknown values with 422.
-
-        Harness-specific shutdown runs from the FastAPI lifespan
-        teardown path after uvicorn receives SIGTERM/SIGINT, so
-        in-flight turns are cancelled gracefully without competing
-        with uvicorn's process-level signal handlers.
-
-        :returns: A configured :class:`FastAPI` instance ready to
-            be served by ``omnigent.runtime.harnesses._runner``.
-        """
-        app = FastAPI(title="omnigent-harness", lifespan=self._lifespan)
-        # Instrument the harness ASGI app so HTTP calls from the runner
-        # (over the per-conversation Unix socket) continue the caller's
-        # trace rather than rooting a fresh one.
-        from omnigent.runtime import telemetry
-
-        telemetry.instrument_fastapi_app(app)
-        # FastAPI / Starlette types add_exception_handler narrowly
-        # (Callable[[Request, Exception], ...]) — the OmnigentError
-        # subclass annotation is what we actually want at runtime, but
-        # the static type doesn't accept it. Cast at the boundary.
-        app.add_exception_handler(OmnigentError, _handle_omnigent_error)  # type: ignore[arg-type]
-        # Health probe lives at root (matches AP's app.py:125).
-        app.add_api_route("/health", _health, methods=["GET"])
-        app.include_router(self._build_v1_router(), prefix="/v1")
-        return app
-
-    def _check_auth(self, request: Request) -> Response | None:
-        """
-        Authenticate a ``/v1`` request with the per-spawn bearer token (S1).
-
-        The harness control channel is a uid-isolated Unix socket on POSIX but a
-        loopback-TCP listener on Windows, where any local process can connect.
-        The ``/v1`` event endpoint starts turns, runs tools, and satisfies
-        approval / policy verdicts, so it must not be reachable by an
-        unauthenticated peer that merely learns the (non-secret)
-        ``conversation_id``. The runner stashes the expected token on
-        ``app.state.harness_auth_token``; the parent (process_manager) presents
-        it as ``Authorization: Bearer <token>``. Comparison is constant-time.
-
-        Checked in the event handler rather than via middleware so the SSE
-        ``StreamingResponse`` and lifespan teardown are untouched
-        (``BaseHTTPMiddleware`` interferes with both). ``/health`` is never
-        gated. When no token is configured — the app was built outside the
-        runner, e.g. a unit test calling ``create_app()`` directly — the gate is
-        inert, preserving those callers' direct access.
-
-        :param request: The inbound request, for ``Authorization`` + app.state.
-        :returns: A 401 :class:`Response` to short-circuit on failure, or
-            ``None`` to proceed.
-        """
-        expected = getattr(request.app.state, "harness_auth_token", None)
-        if not expected:
-            return None
-        header = request.headers.get("Authorization", "")
-        scheme, _, token = header.partition(" ")
-        if scheme.lower() != "bearer" or not hmac.compare_digest(token, expected):
-            return JSONResponse({"detail": "unauthorized"}, status_code=401)
-        return None
-
-    @contextlib.asynccontextmanager
-    async def _lifespan(self, _app: FastAPI) -> AsyncIterator[None]:
-        """
-        FastAPI lifespan: cancel, close, and drain on exit.
-
-        Uvicorn owns process-level SIGTERM/SIGINT handling. The
-        scaffold intentionally does not install competing signal
-        handlers here: doing so can prevent uvicorn from setting its
-        own shutdown flag, leaving the harness runner alive after a
-        plain ``SIGTERM``. Instead, uvicorn enters lifespan teardown
-        and this ``finally`` block performs harness-specific cleanup:
-        cancel in-flight Futures, invoke subclass shutdown hooks, and
-        drain briefly for graceful completion.
-
-        :param _app: The FastAPI app (unused — required by the
-            lifespan protocol).
-        """
-        try:
-            yield
-        finally:
-            self._on_shutdown_signal()
-            await self.on_shutdown()
-            await self._drain_for_shutdown()
+    async def shutdown(self) -> None:
+        """Cancel running turns, release what the harness owns, and let turns finalize."""
+        self._on_shutdown_signal()
+        await self.on_shutdown()
+        await self._drain_for_shutdown()
 
     def _on_shutdown_signal(self) -> None:
         """
@@ -1188,8 +845,7 @@ class HarnessApp:
         happens after :meth:`_drain_for_shutdown` runs.
         """
         if self._shutting_down.is_set():
-            # Second signal — escalate immediately. uvicorn's
-            # default SIGTERM handler will take over.
+            # Second signal — the hard-exit timer is running.
             return
         self._shutting_down.set()
         for ctx in self._in_flight.values():
@@ -1209,80 +865,6 @@ class HarnessApp:
         while self._in_flight and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
 
-    def _build_v1_router(self) -> APIRouter:
-        """
-        Build the ``/v1`` router with the route handlers.
-
-        The router is bound to a bound method on ``self`` so the
-        handler closes over the scaffold instance — no FastAPI
-        dependency-injection plumbing needed.
-
-        Mounts the session-keyed surface per
-        ``designs/session_rearchitecture.md`` §3 "Endpoints":
-
-        - ``POST /v1/sessions/{conversation_id}/events`` —
-          downward events (``message``, ``interrupt``,
-          ``tool_result``, ``approval``). The body's ``type``
-          field discriminates the variant; FastAPI / Pydantic
-          rejects unknown values with 422.
-
-        The handler validates the path's ``conversation_id``
-        against :attr:`fastapi.applications.FastAPI.state.conversation_id`
-        (stashed by the runner per ``_runner.py``) and 404s on
-        mismatch.
-
-        :returns: A configured :class:`APIRouter`.
-        """
-        router = APIRouter()
-        router.add_api_route(
-            "/sessions/{conversation_id}/events",
-            self._post_session_event,
-            methods=["POST"],
-            # MessageEvent variants stream a turn back as SSE
-            # (StreamingResponse) while the other variants return
-            # 204; declaring response_model=None disables OpenAPI
-            # introspection that would otherwise reject the
-            # heterogeneous return type.
-            response_model=None,
-        )
-        router.add_api_route(
-            "/sessions/{conversation_id}/mcp-status",
-            self._get_live_mcp_status,
-            methods=["GET"],
-            response_model=None,
-        )
-        router.add_api_route(
-            "/sessions/{conversation_id}/mcp-reconnect",
-            self._post_live_mcp_reconnect,
-            methods=["POST"],
-            response_model=None,
-        )
-        return router
-
-    def _live_mcp_request_error(self, request: Request, conversation_id: str) -> Response | None:
-        """Authorize a live-MCP request."""
-        denied = self._check_auth(request)
-        if denied is not None:
-            return denied
-        self._check_conversation_id(request, conversation_id)
-        return None
-
-    async def _get_live_mcp_status(self, conversation_id: str, request: Request) -> Response:
-        """Handle ``GET /v1/sessions/{conversation_id}/mcp-status``."""
-        refused = self._live_mcp_request_error(request, conversation_id)
-        if refused is not None:
-            return refused
-        result = await self.live_mcp_status_result()
-        return JSONResponse(result["body"], status_code=result["status"])
-
-    async def _post_live_mcp_reconnect(self, conversation_id: str, request: Request) -> Response:
-        """Handle ``POST /v1/sessions/{conversation_id}/mcp-reconnect`` with ``{"name": ...}``."""
-        refused = self._live_mcp_request_error(request, conversation_id)
-        if refused is not None:
-            return refused
-        result = await self.live_mcp_reconnect_result(await _live_mcp_server_name(request))
-        return JSONResponse(result["body"], status_code=result["status"])
-
     async def live_mcp_status_result(self) -> dict[str, Any]:
         """The harness's MCP connections, or why not, as ``{"status", "body"}``."""
         if not self.supports_live_mcp_control():
@@ -1290,34 +872,34 @@ class HarnessApp:
         try:
             statuses = await self.live_mcp_statuses()
         except TimeoutError:
-            return _live_mcp_failure(status.HTTP_504_GATEWAY_TIMEOUT, "mcp_status_timeout")
+            return _live_mcp_failure(504, "mcp_status_timeout")
         except Exception:
             _logger.warning("Reading live MCP status failed", exc_info=True)
-            return _live_mcp_failure(status.HTTP_502_BAD_GATEWAY, "mcp_status_failed")
-        return {"status": status.HTTP_200_OK, "body": _live_mcp_body(statuses)}
+            return _live_mcp_failure(502, "mcp_status_failed")
+        return {"status": 200, "body": _live_mcp_body(statuses)}
 
     async def live_mcp_reconnect_result(self, name: object) -> dict[str, Any]:
         """Reconnect the MCP server *name*; its connections afterwards, or why not."""
         if not self.supports_live_mcp_control():
             return _live_mcp_unsupported()
         if not isinstance(name, str) or not name.strip():
-            return _live_mcp_failure(status.HTTP_400_BAD_REQUEST, "invalid_request")
+            return _live_mcp_failure(400, "invalid_request")
         reconnect_error: str | None = None
         try:
             await self.reconnect_live_mcp_server(name)
         except LiveMcpHarnessNotRunning:
-            return _live_mcp_failure(status.HTTP_409_CONFLICT, "harness_not_running")
+            return _live_mcp_failure(409, "harness_not_running")
         except LiveMcpServerUnknown:
-            return _live_mcp_failure(status.HTTP_404_NOT_FOUND, "mcp_server_unknown")
+            return _live_mcp_failure(404, "mcp_server_unknown")
         except TimeoutError:
-            return _live_mcp_failure(status.HTTP_504_GATEWAY_TIMEOUT, "mcp_reconnect_timeout")
+            return _live_mcp_failure(504, "mcp_reconnect_timeout")
         except LiveMcpReconnectRefused as exc:
             _logger.info("The harness refused to reconnect MCP server %r: %s", name, exc)
             reconnect_error = _live_mcp_detail(exc) or "Reconnect failed."
         except Exception:
             # Other failures can carry internal detail, so only the log gets it.
             _logger.warning("Reconnecting MCP server %r failed", name, exc_info=True)
-            return _live_mcp_failure(status.HTTP_502_BAD_GATEWAY, "mcp_reconnect_failed")
+            return _live_mcp_failure(502, "mcp_reconnect_failed")
         body: dict[str, Any]
         try:
             body = _live_mcp_body(await self.live_mcp_statuses())
@@ -1327,150 +909,16 @@ class HarnessApp:
             body = {"running": True, "servers": [], "status_unavailable": True}
         if reconnect_error is not None:
             body["reconnect_error"] = reconnect_error
-        return {"status": status.HTTP_200_OK, "body": body}
+        return {"status": 200, "body": body}
 
-    def _check_conversation_id(self, request: Request, conversation_id: str) -> None:
+    async def interrupt_turn(self) -> InterruptOutcome | None:
         """
-        Validate that a session-keyed URL targets this scaffold's
-        conversation.
+        Stop the running turn.
 
-        The harness scaffold is per-conversation: a single
-        subprocess serves exactly one ``conversation_id`` (set on
-        ``app.state.conversation_id`` by the runner — see
-        ``omnigent/runtime/harnesses/_runner.py``). Any
-        session-keyed request whose path does not match is
-        addressed at the wrong subprocess; failing with 404 is the
-        same shape the Omnigent side uses for unknown conversations
-        (per ``omnigent/server/routes/sessions.py``).
-
-        Boot ordering: ``app.state.conversation_id`` is set in
-        ``_runner._load_harness_app`` AFTER the FastAPI app is
-        constructed but BEFORE uvicorn starts serving requests, so
-        any handler that runs has guaranteed access to it. A
-        missing attribute means the scaffold is being driven by a
-        custom embedder that skipped that step — fail loud with
-        500 rather than silently accept any conversation_id.
-
-        :param request: The FastAPI request, used to read
-            ``app.state.conversation_id``.
-        :param conversation_id: The id from the URL path.
-        :raises OmnigentError: 500 if ``app.state.conversation_id``
-            is unset (misconfiguration); 404 if the path id does
-            not match the scaffold's bound id.
-        """
-        bound = getattr(request.app.state, "conversation_id", None)
-        if bound is None:
-            raise OmnigentError(
-                "harness scaffold has no conversation_id bound on app.state — "
-                "the runner must set app.state.conversation_id before serving",
-                code=ErrorCode.INTERNAL_ERROR,
-            )
-        if bound != conversation_id:
-            raise OmnigentError(
-                f"conversation {conversation_id!r} not served by this harness "
-                f"(bound to {bound!r})",
-                code=ErrorCode.NOT_FOUND,
-            )
-
-    async def _post_session_event(
-        self,
-        conversation_id: str,
-        body: InboundEventRequest,
-        request: Request,
-    ) -> StreamingResponse | Response:
-        """
-        Handle ``POST /v1/sessions/{conversation_id}/events``.
-
-        Single discriminated entry point for every downward event
-        (``message``, ``interrupt``, ``tool_result``, ``approval``)
-        per ``designs/session_rearchitecture.md`` §3. After
-        validating the path's ``conversation_id`` matches the
-        scaffold's bound conversation, dispatches by ``body.type``
-        onto the matching per-action implementation.
-
-        Dispatch table:
-
-        - :class:`MessageEvent` → :meth:`_start_or_inject_turn`
-          after adapting to :class:`CreateResponseRequest`
-          (streaming SSE for new turns, 204 for in-band
-          injections).
-        - :class:`InterruptEvent` → cancel every in-flight turn
-          (single-entry in practice; 404 if none in flight).
-        - :class:`ToolResultEvent` → resolve the parked Future
-          on whichever in-flight turn has the matching
-          ``call_id``; stale ids silently no-op.
-        - :class:`ApprovalEvent` → :meth:`_resolve_elicitation`
-          after adapting to :class:`ElicitationResult` (404 on
-          unknown elicitation_id — single-shot correlation).
-
-        Unknown ``type`` values fail at request validation with
-        422 (Pydantic discriminator), per ``designs/DESIGN_PRINCIPLES.md``
-        fail-loud.
-
-        :param conversation_id: AP-allocated conversation id from
-            the URL, e.g. ``"conv_abc123"``. Must match
-            ``app.state.conversation_id``.
-        :param body: Decoded discriminated-union event body.
-        :param request: The FastAPI request, used to validate
-            ``conversation_id``.
-        :returns: A :class:`StreamingResponse` for a fresh
-            ``message`` event that starts a turn, or a 204
-            :class:`Response` for every other case (injection,
-            interrupt, tool_result, approval).
-        :raises OmnigentError: 404 on conversation_id mismatch,
-            unknown elicitation_id, or interrupt with no
-            in-flight turn; 503 on shutdown for fresh turns.
-        """
-        denied = self._check_auth(request)
-        if denied is not None:
-            return denied
-        self._check_conversation_id(request, conversation_id)
-        if isinstance(body, MessageEvent):
-            from omnigent.automation_permissions import FACTORY_ROLE_AUTOMATION_HEADER
-
-            return await self._start_or_inject_turn(
-                body.to_create_request(),
-                session_id=conversation_id,
-                factory_role_automation=(
-                    request.headers.get(FACTORY_ROLE_AUTOMATION_HEADER) == "true"
-                ),
-            )
-        if isinstance(body, InterruptEvent):
-            return await self._handle_interrupt_event()
-        if isinstance(body, ToolResultEvent):
-            return await self._handle_tool_result_event(body)
-        if isinstance(body, ApprovalEvent):
-            return await self._resolve_elicitation(
-                body.elicitation_id, body.to_elicitation_result()
-            )
-        if isinstance(body, PolicyVerdictEvent):
-            return await self._handle_policy_verdict_event(body)
-        # Pydantic's discriminated-union validator should reject
-        # unknown variants before we reach this branch; if it ever
-        # falls through, fail loud rather than silently no-op.
-        raise OmnigentError(
-            f"unsupported inbound event type {type(body).__name__!r}",
-            code=ErrorCode.INVALID_INPUT,
-        )
-
-    async def _handle_interrupt_event(self) -> Response:
-        """
-        Apply an :class:`InterruptEvent` to the in-flight turn.
-
-        The harness has at most one in-flight turn per conversation
-        in practice, but the registry is a dict so this iterates
-        defensively. If no turn is in flight, 404s — fail loud
-        rather than silently no-op so a stray interrupt arriving
-        after a turn ended surfaces as an obvious operator error.
-
-        :returns: 204 on success.
-        :raises OmnigentError: 404 if no turn is in flight.
+        :returns: How that went, or ``None`` when no turn is running.
         """
         if not self._in_flight:
-            raise OmnigentError(
-                "no in-flight turn to interrupt",
-                code=ErrorCode.NOT_FOUND,
-            )
+            return None
         for ctx in self._in_flight.values():
             ctx.cancelled.set()
             ctx._cancel_pending()
@@ -1479,73 +927,14 @@ class HarnessApp:
         # — otherwise it resumes the abandoned turn and the agent runs one behind.
         async with self._lock:
             self._active_turn_ctx = None
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
+        return InterruptOutcome.INTERRUPTED
 
-    async def _handle_tool_result_event(self, body: ToolResultEvent) -> Response:
+    def complete_tool(self, call_id: str, output: str) -> bool:
+        """Give a tool's output to whichever running turn waits for it.
+
+        :returns: Whether one did. A stale id is a benign race, not an error.
         """
-        Apply a :class:`ToolResultEvent` to whichever in-flight
-        turn has a matching parked tool-call Future.
-
-        Loose-by-default semantics — stale ``call_id`` entries
-        silently no-op. Benign races (turn cancelled mid-event,
-        Future already resolved on a different path) MUST NOT
-        surface as hard failures upstream; the streaming response
-        is the source of truth for whether the result actually
-        landed.
-
-        :param body: The decoded :class:`ToolResultEvent`.
-        :returns: 204 No Content.
-        """
-        for ctx in self._in_flight.values():
-            if ctx._complete_tool(body.call_id, body.output):
-                break
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-    async def _handle_policy_verdict_event(self, body: PolicyVerdictEvent) -> Response:
-        """
-        Apply a :class:`PolicyVerdictEvent` to whichever in-flight
-        turn has a matching parked policy-evaluation Future.
-
-        Loose semantics — stale ``evaluation_id`` entries silently
-        no-op, same as :meth:`_handle_tool_result_event`.
-
-        :param body: The decoded :class:`PolicyVerdictEvent`.
-        :returns: 204 No Content.
-        """
-        verdict = PolicyVerdictPayload(
-            action=body.action,
-            reason=body.reason,
-            data=body.data,
-        )
-        for ctx in self._in_flight.values():
-            if ctx._complete_policy_evaluation(body.evaluation_id, verdict):
-                break
-        else:
-            # A dropped verdict leaves its turn parked until the eval timeout.
-            _logger.warning(
-                "Policy verdict %s matched no pending evaluation (%d in-flight turns)",
-                body.evaluation_id,
-                len(self._in_flight),
-            )
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-    async def _start_or_inject_turn(
-        self,
-        request: CreateResponseRequest,
-        *,
-        session_id: str | None = None,
-        factory_role_automation: bool = False,
-    ) -> StreamingResponse | Response:
-        """Answer a ``message`` event: a stream for a new turn, 204 for an injection."""
-        ctx = await self.begin_turn(
-            request, session_id=session_id, factory_role_automation=factory_role_automation
-        )
-        if ctx is None:
-            return Response(status_code=status.HTTP_204_NO_CONTENT)
-        return StreamingResponse(
-            self._stream_turn(request, ctx, model=request.model or ""),
-            media_type="text/event-stream",
-        )
+        return any(ctx._complete_tool(call_id, output) for ctx in self._in_flight.values())
 
     def accepts_injection(self) -> bool:
         """Whether a message sent now would go to the running turn."""
@@ -1631,15 +1020,6 @@ class HarnessApp:
             self._active_turn_ctx = ctx
         return ctx
 
-    async def _stream_turn(
-        self, request: CreateResponseRequest, ctx: TurnContext, model: str
-    ) -> AsyncIterator[bytes]:
-        """Yield :meth:`turn_events` as SSE frames."""
-        events = self.turn_events(request, ctx, model)
-        async with contextlib.aclosing(events):
-            async for event in events:
-                yield _format_sse_event(event)
-
     async def turn_events(
         self, request: CreateResponseRequest, ctx: TurnContext, model: str
     ) -> AsyncGenerator[HarnessStreamEvent]:
@@ -1682,16 +1062,6 @@ class HarnessApp:
                 self._heartbeat_loop(ctx),
                 name=f"harness-heartbeat:{ctx.response_id}",
             )
-            # Track the sequence_number of the last non-heartbeat
-            # event emitted on this stream so we can stamp the
-            # heartbeat's ``last_event_seq`` field at yield time.
-            # Per the contract (§Heartbeats), heartbeats carry the
-            # *previous* user-visible event's sequence number so
-            # consumers can detect dropped events. ``None`` until
-            # the first non-heartbeat event lands; the initial
-            # response.created / response.in_progress envelope
-            # events count, so this populates immediately.
-            last_event_seq: int | None = sequence - 1 if sequence > 0 else None
             while True:
                 event = await ctx._event_queue.get()
                 if event is None:
@@ -1700,16 +1070,6 @@ class HarnessApp:
                     # below.
                     break
                 event.sequence_number = sequence
-                if isinstance(event, HeartbeatEvent):
-                    # Stamp timing metadata at emit time, not
-                    # construction time, so ``server_time`` reflects
-                    # when the event actually leaves the queue and
-                    # ``last_event_seq`` reflects the actual stream
-                    # state at that moment.
-                    event.server_time = _utc_now_iso()
-                    event.last_event_seq = last_event_seq
-                else:
-                    last_event_seq = sequence
                 sequence += 1
                 yield event
             terminal = await self._build_terminal_event(
@@ -2098,7 +1458,7 @@ class HarnessApp:
         sequence: int,
     ) -> ServerStreamEvent:
         """
-        Construct the terminal SSE event after ``run_turn`` returns.
+        Construct the terminal event after ``run_turn`` returns.
 
         :param ctx: The per-turn context (used to read
             ``response_id``).
@@ -2150,7 +1510,7 @@ class HarnessApp:
 
         # Convert the inner executor's usage dict to a ResponseObject
         # Usage instance so the harness client can read it from the
-        # serialized response.completed SSE payload.
+        # serialized response.completed payload.
         usage: Usage | None = None
         if ctx.provider_usage is not None:
             u = ctx.provider_usage
@@ -2181,7 +1541,7 @@ class HarnessApp:
         )
         terminal: ServerStreamEvent
         if status_value == "completed":
-            terminal = _HarnessCompletedEvent(
+            terminal = HarnessCompletedEvent(
                 type="response.completed",
                 response=response,
                 sequence_number=sequence,
@@ -2190,7 +1550,7 @@ class HarnessApp:
                 framework_context_ids=ctx.framework_context_ids,
             )
         elif status_value == "failed":
-            terminal = _HarnessFailedEvent(
+            terminal = HarnessFailedEvent(
                 type="response.failed",
                 source="harness",
                 response=response,
@@ -2207,67 +1567,6 @@ class HarnessApp:
             )
         return terminal
 
-    async def _resolve_elicitation(
-        self,
-        elicitation_id: str,
-        body: ElicitationResult,
-    ) -> Response:
-        """
-        Resolve a parked elicitation Future from an
-        :class:`ApprovalEvent`.
-
-        Invoked by :meth:`_post_session_event` for ``approval``
-        events. The id MUST belong to an outstanding elicitation
-        on one of the in-flight turns; otherwise raises 404.
-
-        :param elicitation_id: Correlation id from the event body.
-        :param body: MCP-shape :class:`ElicitationResult` adapted
-            from the :class:`ApprovalEvent`.
-        :returns: 204 on success.
-        :raises OmnigentError: 404 if no pending elicitation
-            matches the id (across all in-flight turns).
-        """
-        for ctx in self._in_flight.values():
-            if ctx._complete_elicitation(elicitation_id, body):
-                return Response(status_code=status.HTTP_204_NO_CONTENT)
-        raise OmnigentError(
-            f"no outstanding elicitation {elicitation_id!r}",
-            code=ErrorCode.NOT_FOUND,
-        )
-
-
-def _format_sse_event(event: HarnessStreamEvent) -> bytes:
-    """
-    Serialize a typed event to an SSE wire frame.
-
-    Wire shape: ``event: <name>\\ndata: <json>\\n\\n``.
-
-    :param event: Any variant from
-        :data:`omnigent.server.schemas.ServerStreamEvent`.
-    :returns: UTF-8-encoded bytes ready to ship over the HTTP
-        response.
-    """
-    payload = event.model_dump_json(exclude_none=True)
-    return f"event: {event.type}\ndata: {payload}\n\n".encode()
-
-
-def _utc_now_iso() -> str:
-    """
-    Return the current UTC wall-clock as an ISO 8601 string.
-
-    Used for ``HeartbeatEvent.server_time`` so consumers can
-    detect clock drift between producer and consumer. Format
-    matches the contract example: ``"2026-04-27T15:30:00Z"``
-    (trailing ``Z`` for UTC, microseconds elided to keep the
-    wire compact).
-
-    :returns: An ISO 8601 timestamp like
-        ``"2026-04-27T15:30:00Z"``.
-    """
-    import datetime
-
-    return datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
 
 # Note: ``HarnessApp._build_error_detail`` is the canonical
 # implementation. Per-harness wraps that need to map SDK-specific
@@ -2275,32 +1574,3 @@ def _utc_now_iso() -> str:
 # AP-side retryable allowlist override the method on their
 # subclass — see
 # :meth:`omnigent.runtime.harnesses._executor_adapter.ExecutorAdapter._build_error_detail`.
-
-
-async def _health() -> dict[str, str]:
-    """
-    Liveness probe — matches AP's ``/health`` shape.
-
-    :returns: ``{"status": "ok"}``.
-    """
-    return {"status": "ok"}
-
-
-async def _handle_omnigent_error(_request: Request, exc: OmnigentError) -> Response:
-    """
-    Convert :class:`OmnigentError` into a JSON response with the
-    correct HTTP status.
-
-    Mirrors AP's exception handler at
-    ``omnigent/server/app.py``.
-
-    :param _request: Unused (FastAPI signature requirement).
-    :param exc: The application error to render.
-    :returns: A JSON response with the error code + message.
-    """
-    from fastapi.responses import JSONResponse
-
-    return JSONResponse(
-        status_code=exc.http_status,
-        content={"error": {"code": exc.code, "message": exc.message}},
-    )

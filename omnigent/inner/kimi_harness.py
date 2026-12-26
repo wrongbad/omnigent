@@ -41,14 +41,13 @@ from __future__ import annotations
 import logging
 import os
 
-from fastapi import FastAPI
-
 from omnigent.harness_startup_config import resolve_harness_path
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.kimi_executor import KimiExecutor, _resolve_skills_dirs
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 _logger = logging.getLogger(__name__)
 
@@ -102,7 +101,6 @@ def _build_kimi_executor() -> Executor:
     )
 
 
-def create_app() -> FastAPI:
-    """Build the kimi harness's FastAPI app (required entry point)."""
-    adapter = ExecutorAdapter(executor_factory=_build_kimi_executor)
-    return adapter.build()
+def create_app() -> HarnessApp:
+    """Build the kimi harness (required entry point)."""
+    return ExecutorAdapter(executor_factory=_build_kimi_executor)

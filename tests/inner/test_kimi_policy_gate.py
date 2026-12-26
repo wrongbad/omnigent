@@ -41,7 +41,7 @@ from omnigent.policies.types import FAIL_CLOSED_PHASES, fails_closed
 from omnigent.runner.policy_proxy import _evaluate_policy_via_omnigent
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.runtime.harnesses._scaffold import TurnContext
-from omnigent.server.schemas import CreateResponseRequest
+from tests._helpers.acp import harness_client
 
 _FAKE_KIMI = textwrap.dedent(
     """
@@ -801,13 +801,19 @@ class GovernedKimiAcpTest(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(adapter.on_shutdown)
         self.addAsyncCleanup(executor.close)
         with self.guard_headless():
-            response = await adapter._start_or_inject_turn(
-                CreateResponseRequest(model="offline", input="hello"), session_id="session"
-            )
-            frames = b"".join([frame async for frame in response.body_iterator])
+            async with harness_client(adapter, "session") as (client, _):
+                response = await client.post(
+                    "/v1/sessions/session/events",
+                    json={
+                        "type": "message",
+                        "role": "user",
+                        "model": "offline",
+                        "content": "hello",
+                    },
+                )
         self.assertTrue(callable(executor._policy_evaluator))
         self.assertTrue(callable(executor._elicitation_choice_handler))
-        self.assertIn(b"done", frames)
+        self.assertIn("done", response.text)
         self.assertEqual(_read_lines(self.out / "prompts"), ["prompt"])
 
     async def test_ungoverned_turn_still_runs(self):

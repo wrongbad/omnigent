@@ -2,7 +2,7 @@
 Tests for the ``harness: antigravity`` wrap shape.
 
 Mirror of the openai-agents wrap tests — verifies the wrap module has the
-same shape (registry entry, FastAPI app routes, env-var-driven lazy
+same shape (registry entry, served app, env-var-driven lazy
 executor construction). Does NOT exercise the real ``google-antigravity``
 SDK; the inner :class:`AntigravityExecutor.__init__` is mocked so the
 tests pass without the package installed.
@@ -16,6 +16,7 @@ import pytest
 
 from omnigent.inner import antigravity_harness
 from omnigent.runtime.harnesses import _HARNESS_MODULES
+from tests._helpers.acp import harness_client
 
 
 def test_harness_module_registered_in_module_registry() -> None:
@@ -28,19 +29,10 @@ def test_harness_module_registered_in_module_registry() -> None:
     assert _HARNESS_MODULES.get("antigravity") == "omnigent.inner.antigravity_harness"
 
 
-def test_create_app_returns_fastapi_with_required_routes() -> None:
-    """``create_app()`` returns a FastAPI app exposing the harness API.
-
-    The :class:`AntigravityExecutor` is constructed lazily on the first
-    turn (not at app build time), so this passes without
-    ``google-antigravity`` installed.
-    """
-    app = antigravity_harness.create_app()
-    # The harness API routes are mounted via a lazily-included router, so the
-    # OpenAPI schema is the reliable surface to assert against.
-    paths = set(app.openapi().get("paths", {}).keys())
-    assert "/health" in paths
-    assert "/v1/sessions/{conversation_id}/events" in paths
+async def test_create_app_serves_the_harness() -> None:
+    """``create_app()`` builds without the vendor CLI or SDK, and answers over ACP."""
+    async with harness_client(antigravity_harness.create_app()) as (client, _):
+        assert (await client.get("/health")).status_code == 200
 
 
 _ALL_ANTIGRAVITY_ENV = (

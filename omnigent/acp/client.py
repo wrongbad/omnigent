@@ -104,7 +104,7 @@ class AcpClient:
 
     # ── Connection ─────────────────────────────────────────────────
 
-    async def _ready(self) -> JsonRpcConnection:
+    async def ready(self) -> JsonRpcConnection:
         """The connection, with its session active; opened on first use."""
         async with self._lock:
             if self._conn is not None and not self._conn.closed:
@@ -214,7 +214,7 @@ class AcpClient:
         :raises JsonRpcError: The agent refused the message.
         :raises ConnectionClosed: The agent is gone.
         """
-        conn = await self._ready()
+        conn = await self.ready()
         claimed = self.claim_turn()
         if claimed is not None:
             # The agent is at work already: the message joins that work.
@@ -251,7 +251,7 @@ class AcpClient:
         turn = self.active_turn
         if turn is None:
             raise NoActiveTurn
-        conn = await self._ready()
+        conn = await self.ready()
         if self._extended:
             self._spawn(self._steer(conn, self._carried_prompt(turn, body, False)))
         else:
@@ -379,7 +379,7 @@ class AcpClient:
         turn = self.active_turn
         if turn is None:
             raise NoActiveTurn
-        conn = await self._ready()
+        conn = await self.ready()
         turn.cancelled = True
         if self._extended:
             answer = await conn.request(ext.INTERRUPT, {"sessionId": self._session_id})
@@ -415,7 +415,7 @@ class AcpClient:
 
     async def mcp(self, method: str, name: str | None = None) -> JsonObject | None:
         """The harness's own MCP connections, or ``None`` if it cannot report them."""
-        conn = await self._ready()
+        conn = await self.ready()
         if not self._extended:
             return None
         params: JsonObject = {"sessionId": self._session_id}

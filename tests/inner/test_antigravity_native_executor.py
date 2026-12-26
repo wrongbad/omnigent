@@ -2691,7 +2691,7 @@ def test_stop_settles_a_turn_parked_on_a_permission_prompt(
     executor = _executor(tmp_path)
     adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
 
-    async def drive() -> tuple[int, TurnContext, int, int]:
+    async def drive() -> tuple[InterruptOutcome | None, TurnContext, int, int]:
         ctx = TurnContext(
             response_id="resp_1", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
         )
@@ -2701,15 +2701,15 @@ def test_stop_settles_a_turn_parked_on_a_permission_prompt(
         )
         await poll_until_async(lambda: agy_status.reads >= 2 or request.done(), timeout_s=10)
         assert not request.done()
-        response = await asyncio.wait_for(adapter._handle_interrupt_event(), timeout=5)
+        response = await asyncio.wait_for(adapter.interrupt_turn(), timeout=5)
         with pytest.raises(RuntimeError, match="did not confirm"):
             await asyncio.wait_for(request, timeout=5)
         reads_at_settle = len(reads_requested)
         await asyncio.sleep(0.05)
-        return response.status_code, ctx, reads_at_settle, len(reads_requested)
+        return response, ctx, reads_at_settle, len(reads_requested)
 
-    status_code, ctx, reads_at_settle, reads_later = asyncio.run(drive())
-    assert status_code == 503
+    outcome, ctx, reads_at_settle, reads_later = asyncio.run(drive())
+    assert outcome is InterruptOutcome.FAILED
     assert not ctx.cancelled.is_set()
     assert len(_injected(injected)) == 1
     assert reads_later == reads_at_settle

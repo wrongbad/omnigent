@@ -79,14 +79,13 @@ import logging
 import os
 from pathlib import Path
 
-from fastapi import FastAPI
-
 from omnigent.harness_startup_config import resolve_harness_path
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.inner.pi_executor import PiExecutor
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 _logger = logging.getLogger(__name__)
 
@@ -173,7 +172,7 @@ def _build_pi_executor() -> Executor:
     turn. CLI discovery happens at this point; credentials resolve
     asynchronously before the first request. Operators
     see the failure surface as a startup error on the first
-    request, not at FastAPI app boot.
+    request, not at process start.
 
     :returns: A configured :class:`PiExecutor` instance.
     :raises ImportError: If the ``pi`` CLI isn't on PATH and
@@ -243,21 +242,18 @@ def _resolve_skills_filter() -> str | list[str]:
     return "all"
 
 
-def create_app() -> FastAPI:
+def create_app() -> HarnessApp:
     """
-    Build the pi harness's FastAPI app.
+    Build the pi harness.
 
     Required entry point per the harness contract — the runner
     imports this module (resolved from
     :data:`omnigent.runtime.harnesses._HARNESS_MODULES`) and
     invokes ``create_app()`` to get the app it serves.
 
-    :returns: The FastAPI app from :class:`ExecutorAdapter`'s
-        :meth:`build` method, with all routes from the harness
-        API subset wired up. The wrapped :class:`PiExecutor`
-        is constructed lazily on the first turn (so an absent
+    :returns: The :class:`ExecutorAdapter` that drives the executor. The
+        wrapped :class:`PiExecutor` is constructed lazily on the first turn (so an absent
         ``pi`` CLI surfaces as a request-time error, not a
-        FastAPI app-boot crash).
+        startup crash).
     """
-    adapter = ExecutorAdapter(executor_factory=_build_pi_executor)
-    return adapter.build()
+    return ExecutorAdapter(executor_factory=_build_pi_executor)

@@ -5,8 +5,7 @@ Does NOT exercise the real Claude SDK (no API key needed). Verifies:
 
 - The wrap module exports :func:`create_app` and the registry
   resolves ``"claude-sdk"`` to it.
-- ``create_app()`` returns a FastAPI app with the harness API
-  subset routes wired up.
+- ``create_app()`` returns the harness, served over ACP.
 - The wrap reads its env-var config at executor construction
   time — verified by inspecting the lazy factory's behavior
   with mocked ``ClaudeSDKExecutor``.
@@ -27,8 +26,8 @@ import pytest
 
 from omnigent.inner import claude_sdk_harness
 from omnigent.inner.claude_model_access import ClaudeModelAccess
-from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.harnesses import _HARNESS_MODULES
+from tests._helpers.acp import harness_client
 
 
 def test_harness_module_registered_in_module_registry() -> None:
@@ -41,24 +40,10 @@ def test_harness_module_registered_in_module_registry() -> None:
     assert _HARNESS_MODULES.get("claude") == "omnigent.inner.claude_sdk_harness"
 
 
-def test_create_app_returns_fastapi_with_required_routes() -> None:
-    """``create_app()`` returns a FastAPI app exposing the harness API.
-
-    Verifies the wrap successfully:
-    - Imports the executor adapter + Claude SDK executor.
-    - Builds the FastAPI app via ExecutorAdapter.build().
-    - Mounts the standard harness routes.
-
-    The actual ClaudeSDKExecutor is constructed lazily on the
-    first turn (not at app build time), so this test passes
-    without a real ``claude`` CLI on PATH.
-    """
-    app = claude_sdk_harness.create_app()
-    paths = {route.path for route in iter_effective_routes(app.routes)}
-    # Session-keyed harness API: liveness probe + single
-    # discriminated-event endpoint per §The Harness API Subset.
-    assert "/health" in paths
-    assert "/v1/sessions/{conversation_id}/events" in paths
+async def test_create_app_serves_the_harness() -> None:
+    """``create_app()`` builds without the vendor CLI or SDK, and answers over ACP."""
+    async with harness_client(claude_sdk_harness.create_app()) as (client, _):
+        assert (await client.get("/health")).status_code == 200
 
 
 async def test_profile_credential_resolves_during_async_executor_startup(
@@ -78,8 +63,7 @@ async def test_profile_credential_resolves_during_async_executor_startup(
         return executor
 
     monkeypatch.setattr(claude_sdk_harness, "_build_claude_sdk_executor", build_executor)
-    with patch.object(ExecutorAdapter, "build", lambda self: self):
-        adapter = claude_sdk_harness.create_app()
+    adapter = claude_sdk_harness.create_app()
     assert isinstance(adapter, ExecutorAdapter)
     assert await adapter._ensure_executor_for_turn() is executor
     assert worker_env["ANTHROPIC_AUTH_TOKEN"] == access.placeholder

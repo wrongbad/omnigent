@@ -98,14 +98,13 @@ import platform
 import threading
 from typing import cast
 
-from fastapi import FastAPI
-
 from omnigent.inner.executor import Executor
 from omnigent.inner.openai_agents_sdk_executor import (
     OpenAIAgentsSDKExecutor,
     ReasoningItemIdPolicy,
 )
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 _logger = logging.getLogger(__name__)
 
@@ -225,7 +224,7 @@ def _build_openai_agents_sdk_executor() -> Executor:
     turn. Heavyweight init (eager Databricks credential
     resolution if a profile is set) happens at this point —
     operators see the failure surface as a startup error on the
-    first request, not at FastAPI app boot.
+    first request, not at process start.
 
     :returns: A configured :class:`OpenAIAgentsSDKExecutor`
         instance.
@@ -281,25 +280,22 @@ def _build_openai_agents_sdk_executor() -> Executor:
     )
 
 
-def create_app() -> FastAPI:
+def create_app() -> HarnessApp:
     """
-    Build the openai-agents-sdk harness's FastAPI app.
+    Build the openai-agents-sdk harness.
 
     Required entry point per the harness contract — the runner
     imports this module (resolved from
     :data:`omnigent.runtime.harnesses._HARNESS_MODULES`) and
     invokes ``create_app()`` to get the app it serves.
 
-    :returns: The FastAPI app from :class:`ExecutorAdapter`'s
-        :meth:`build` method, with all routes from the harness
-        API subset wired up. The wrapped
+    :returns: The :class:`ExecutorAdapter` that drives the executor. The wrapped
         :class:`OpenAIAgentsSDKExecutor` is constructed lazily
         on the first turn (so an absent ``openai-agents``
-        package surfaces as a request-time error, not a FastAPI
-        app-boot crash).
+        package surfaces as a request-time error, not a
+        startup crash).
     """
     adapter = ExecutorAdapter(executor_factory=_build_openai_agents_sdk_executor)
-    app = adapter.build()
     # Overlap the first turn's one-time costs with the wait for its message.
     _sdk_prewarm()
-    return app
+    return adapter

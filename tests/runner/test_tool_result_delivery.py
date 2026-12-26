@@ -5,24 +5,21 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from fastapi.responses import StreamingResponse
 
 from omnigent.runner import create_runner_app
 from omnigent.runner.tool_dispatch import dispatch_tool_locally
 from omnigent.runtime.harnesses._scaffold import (
     HarnessApp,
-    MessageEvent,
-    ToolResultEvent,
     TurnContext,
 )
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 from omnigent.server.schemas import CreateResponseRequest
+from tests._helpers.acp import harness_client
 from tests.runner.conftest import _FakeProcessManager, _runner_client
 from tests.runner.helpers import NullServerClient
 
@@ -122,20 +119,6 @@ class _ToolHarness(HarnessApp):
             self.finished.set()
 
 
-class _HarnessStream(httpx.AsyncByteStream):
-    """Keep scaffold SSE streaming; ASGITransport buffers it until turn end."""
-
-    def __init__(self, response: StreamingResponse) -> None:
-        self.response = response
-
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        async for chunk in self.response.body_iterator:
-            yield chunk.encode() if isinstance(chunk, str) else bytes(chunk)
-
-    async def aclose(self) -> None:
-        await self.response.body_iterator.aclose()  # type: ignore[attr-defined]
-
-
 @pytest.mark.parametrize(
     "stream,failures,accept_before_drop,superseded,dead_interrupt",
     [
@@ -176,32 +159,35 @@ async def test_proxy_recovers_tool_delivery(
     async def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         if body["type"] == "message":
-            response = await harness._start_or_inject_turn(
-                MessageEvent.model_validate(body).to_create_request(), session_id=conv
-            )
-            assert isinstance(response, StreamingResponse)
-            return httpx.Response(200, stream=_HarnessStream(response))
+            return await forward(request)
         if body["type"] == "interrupt":
             interrupts.append(request.url.path)
             if dead_interrupt:
                 raise httpx.RemoteProtocolError("harness channel still disconnected")
-            response = await harness._handle_interrupt_event()
-            return httpx.Response(response.status_code)
+            return await forward(request)
         assert body["type"] == "tool_result"
         deliveries.append(body)
         if accept_before_drop or len(deliveries) > failures:
-            await harness._handle_tool_result_event(ToolResultEvent.model_validate(body))
+            await (await forward(request)).aread()
         if superseded and len(deliveries) == failures:
             app.state.live_response_id[conv] = "resp_new"
             app.state.active_turns[conv] = None
-            await harness._handle_interrupt_event()
+            await harness.interrupt_turn()
         if len(deliveries) <= failures:
             raise httpx.RemoteProtocolError("Server disconnected without sending a response")
         return httpx.Response(204)
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="http://harness.local"
-    ) as client:
+    async def forward(request: httpx.Request) -> httpx.Response:
+        return await real.send(
+            real.build_request("POST", request.url.path, content=request.content), stream=True
+        )
+
+    async with (
+        harness_client(harness, conv) as (real, _),
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://harness.local"
+        ) as client,
+    ):
         pm = _FakeProcessManager(client)  # type: ignore[arg-type]
         app = create_runner_app(
             process_manager=cast(HarnessProcessManager, pm),

@@ -61,8 +61,6 @@ import logging
 import os
 from pathlib import Path
 
-from fastapi import FastAPI
-
 from omnigent.inner.copilot_executor import (
     CopilotExecutor,
     CopilotGatewayConfig,
@@ -72,6 +70,7 @@ from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 _logger = logging.getLogger(__name__)
 
@@ -211,7 +210,6 @@ def _build_copilot_executor() -> Executor:
     )
 
 
-def create_app() -> FastAPI:
-    """Build the copilot harness's FastAPI app (required entry point)."""
-    adapter = ExecutorAdapter(executor_factory=_build_copilot_executor, harness_label="Copilot")
-    return adapter.build()
+def create_app() -> HarnessApp:
+    """Build the copilot harness (required entry point)."""
+    return ExecutorAdapter(executor_factory=_build_copilot_executor, harness_label="Copilot")

@@ -58,8 +58,6 @@ from __future__ import annotations
 import logging
 import os
 
-from fastapi import FastAPI
-
 from omnigent.cli_invocation import cli_invocation
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
@@ -67,6 +65,7 @@ from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 _logger = logging.getLogger(__name__)
 
@@ -158,8 +157,8 @@ def _build_acp_executor(extension: AcpExtension = NO_ACP_EXTENSION) -> Executor:
     return AcpExecutor(config=config, cwd=cwd, os_env=_resolve_os_env(), extension=extension)
 
 
-def create_app(extension: AcpExtension = NO_ACP_EXTENSION) -> FastAPI:
-    """Build the generic ACP harness's FastAPI app (required entry point).
+def create_app(extension: AcpExtension = NO_ACP_EXTENSION) -> HarnessApp:
+    """Build the generic ACP harness (required entry point).
 
     The wrapped :class:`AcpExecutor` is constructed lazily on the first turn, so
     a missing command / absent agent binary surfaces as a request-time error
@@ -173,7 +172,6 @@ def create_app(extension: AcpExtension = NO_ACP_EXTENSION) -> FastAPI:
     :returns: The app the runner serves.
     """
     label = os.environ.get(_ENV_NAME, "").strip() or "ACP agent"
-    adapter = ExecutorAdapter(
+    return ExecutorAdapter(
         executor_factory=lambda: _build_acp_executor(extension), harness_label=label
     )
-    return adapter.build()

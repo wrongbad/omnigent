@@ -3,19 +3,22 @@ Tests for the harness runner CLI argument parsing, module
 resolution, and parent-death watchdog.
 
 Spawn-and-serve is exercised by ``test_process_manager.py`` since
-that requires actually waiting on uvicorn — covering the same
+that requires actually waiting on a process — covering the same
 ground here would just duplicate.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Coroutine
+from typing import Any
 
-import httpx
 import pytest
 from fastapi import FastAPI
 
 from omnigent.runtime.harnesses import _runner
+from omnigent.runtime.harnesses._scaffold import HarnessApp
+from tests.runtime.harnesses import _test_harness
 
 
 def test_parse_args_requires_all_args() -> None:
@@ -108,7 +111,7 @@ def test_load_harness_app_import_error_exits(
     message naming the bad module path.
     """
     with pytest.raises(SystemExit) as excinfo:
-        _runner._load_harness_app("missing", "omnigent.does_not_exist", "conv_x")
+        _runner._load_harness_app("omnigent.does_not_exist")
     assert excinfo.value.code == 2
     err = capsys.readouterr().err
     # Catch a future regression where the loud-fail message gets
@@ -128,102 +131,46 @@ def test_load_harness_app_module_without_create_app_exits(
     (``omnigent.errors``) reproduces the failure mode.
     """
     with pytest.raises(SystemExit) as excinfo:
-        _runner._load_harness_app("broken", "omnigent.errors", "conv_x")
+        _runner._load_harness_app("omnigent.errors")
     assert excinfo.value.code == 2
     err = capsys.readouterr().err
     assert "does not export create_app" in err
 
 
 def test_load_harness_app_loads_test_fixture() -> None:
-    """A real module with create_app loads + stashes app state.
-
-    Verifies the happy path: import → factory call →
-    app.state.conversation_id + app.state.harness stash. The
-    conversation id plumbing is the most fragile part of the
-    runner contract (the design doc explicitly forbids parsing
-    it from the socket path), so it gets a focused assertion.
-    """
-    app = _runner._load_harness_app("test", "tests.runtime.harnesses._test_harness", "conv_xyz")
-    # The fixture's create_app() returns a real FastAPI app — the
-    # runner's job is to stash the conversation id on it. If this
-    # fails, the harness can't scope its in-memory state per
-    # §Harness in-memory state.
-    assert app.state.conversation_id == "conv_xyz"
-    # The harness name is also stashed for introspection /
-    # logging — verifies the second app.state plumbing.
-    assert app.state.harness == "test"
+    """A real module with create_app loads its harness."""
+    app = _runner._load_harness_app("tests.runtime.harnesses._test_harness")
+    assert isinstance(app, HarnessApp)
 
 
-def test_create_uvicorn_config_for_unix_socket() -> None:
-    config = _runner._create_uvicorn_config(FastAPI(), "/tmp/runner.sock", None)
-
-    assert config.uds == "/tmp/runner.sock"
-    assert config.timeout_graceful_shutdown == _runner._GRACEFUL_SHUTDOWN_TIMEOUT_S
-    assert config.log_level == _runner._UVICORN_LOG_LEVEL
+def test_load_harness_app_refuses_another_kind_of_app(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A module written for the former HTTP contract fails at boot, by name."""
+    monkeypatch.setattr(_test_harness, "create_app", FastAPI)
+    with pytest.raises(SystemExit) as excinfo:
+        _runner._load_harness_app(_test_harness.__name__)
+    assert excinfo.value.code == 2
+    assert "must return a HarnessApp, not FastAPI" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
-    "bind, host",
+    ("bind", "host"),
     [("127.0.0.1:8765", "127.0.0.1"), ("[::1]:8765", "::1"), ("::1:8765", "::1")],
 )
-def test_create_uvicorn_config_for_tcp_bind(bind: str, host: str) -> None:
-    config = _runner._create_uvicorn_config(FastAPI(), None, bind)
-
-    assert config.host == host
-    assert config.port == 8765
-    assert config.timeout_graceful_shutdown == _runner._GRACEFUL_SHUTDOWN_TIMEOUT_S
-    assert config.log_level == _runner._UVICORN_LOG_LEVEL
+def test_bind_address(bind: str, host: str) -> None:
+    assert _runner._bind_address(bind) == (host, 8765)
 
 
-@pytest.mark.parametrize(
-    ("socket_path", "bind"), [("/tmp/runner.sock", None), (None, "127.0.0.1:8765")]
-)
-def test_create_uvicorn_config_outlives_the_runner_client_keepalive(
-    socket_path: str | None, bind: str | None
-) -> None:
-    # The runner's harness client drops an idle connection after httpx's default
-    # expiry; the harness closing it at the same moment races the next request.
-    config = _runner._create_uvicorn_config(FastAPI(), socket_path, bind)
-
-    assert config.timeout_keep_alive > httpx.Limits().keepalive_expiry
-
-
-def test_create_uvicorn_config_requires_endpoint() -> None:
+async def test_serve_requires_endpoint() -> None:
     with pytest.raises(SystemExit, match="exactly one of --socket or --bind"):
-        _runner._create_uvicorn_config(FastAPI(), None, None)
-
-
-@pytest.mark.parametrize(
-    ("socket_path", "bind"), [("/tmp/runner.sock", None), (None, "127.0.0.1:8765")]
-)
-def test_create_uvicorn_config_preserves_existing_log_handlers(
-    socket_path: str | None, bind: str | None
-) -> None:
-    class TrackingHandler(logging.Handler):
-        def __init__(self) -> None:
-            super().__init__()
-            self.was_closed = False
-            self.messages: list[str] = []
-
-        def emit(self, record: logging.LogRecord) -> None:
-            self.messages.append(record.getMessage())
-
-        def close(self) -> None:
-            self.was_closed = True
-            super().close()
-
-    handler = TrackingHandler()
-    logger = logging.getLogger("omnigent.harness_logging_test")
-    logger.addHandler(handler)
-    try:
-        _runner._create_uvicorn_config(FastAPI(), socket_path, bind)
-
-        assert not handler.was_closed
-        logger.warning("harness ready")
-        assert handler.messages == ["harness ready"]
-    finally:
-        logger.removeHandler(handler)
-        handler.close()
+        await _runner._serve(
+            _test_harness.create_app(),
+            name="test",
+            conversation_id="conv_x",
+            socket_path=None,
+            bind=None,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -239,7 +186,6 @@ def test_configure_logging_writes_to_the_parents_log_file(
     Keeps a harness line next to the spawn that caused it, instead of in a
     separate file an operator has to know to look for.
     """
-    import logging
 
     from omnigent.process_logging import PROCESS_LOG_FILE_ENV_VAR
 
@@ -257,7 +203,6 @@ def test_configure_logging_falls_back_to_a_per_conversation_file(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With no parent log path, the child still gets its own file."""
-    import logging
 
     from omnigent.process_logging import PROCESS_LOG_FILE_ENV_VAR
 
@@ -291,7 +236,6 @@ def test_configure_logging_survives_an_unwritable_log_dir(
 
 def _reset_omnigent_log_handlers() -> None:
     """Drop handlers a previous test attached, so each case asserts its own file."""
-    import logging
 
     for name in ("", "omnigent", "uvicorn"):
         logger = logging.getLogger(name)
@@ -308,18 +252,16 @@ def test_main_freezes_gc_and_arms_first_turn_freeze_before_serving(
 
     calls: list[str] = []
     monkeypatch.setattr(_runner, "_configure_logging", lambda *_a: None)
-    monkeypatch.setattr(_runner, "_load_harness_app", lambda *_a: FastAPI())
+    monkeypatch.setattr(_runner, "_load_harness_app", lambda *_a: _test_harness.create_app())
     monkeypatch.setattr(_runner.gc, "freeze", lambda: calls.append("freeze"))
     monkeypatch.setattr(_scaffold, "_freeze_gc_after_first_turn", False)
 
-    class _Server:
-        def __init__(self, _config: object) -> None:
-            pass
+    def run(main: Coroutine[Any, Any, int]) -> int:
+        main.close()
+        calls.append(f"serve armed={_scaffold._freeze_gc_after_first_turn}")
+        return 0
 
-        def run(self) -> None:
-            calls.append(f"serve armed={_scaffold._freeze_gc_after_first_turn}")
-
-    monkeypatch.setattr(_runner, "_HardExitServer", _Server)
+    monkeypatch.setattr(_runner, "_run", run)
     _runner.main(
         [
             "--harness",

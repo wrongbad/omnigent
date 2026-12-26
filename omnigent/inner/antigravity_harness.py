@@ -36,13 +36,12 @@ from __future__ import annotations
 import logging
 import os
 
-from fastapi import FastAPI
-
 from omnigent.inner.antigravity_executor import AntigravityExecutor
 from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.inner.sandbox import reject_unsupported_harness_sandbox
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 _logger = logging.getLogger(__name__)
 
@@ -78,15 +77,13 @@ def _build_antigravity_executor() -> Executor:
     )
 
 
-def create_app() -> FastAPI:
-    """Build the antigravity harness's FastAPI app.
+def create_app() -> HarnessApp:
+    """Build the antigravity harness.
 
     Required entry point per the harness contract: the runner imports this
     module and calls ``create_app()`` to get the app it serves. The wrapped
     :class:`AntigravityExecutor` is constructed lazily on the first turn.
 
-    :returns: The FastAPI app from :class:`ExecutorAdapter`'s
-        :meth:`build` method.
+    :returns: The :class:`ExecutorAdapter` that drives the executor.
     """
-    adapter = ExecutorAdapter(executor_factory=_build_antigravity_executor)
-    return adapter.build()
+    return ExecutorAdapter(executor_factory=_build_antigravity_executor)

@@ -18,8 +18,6 @@ import asyncio
 import json
 import os
 
-from fastapi import FastAPI
-
 from omnigent.runtime.harnesses._scaffold import HarnessApp, TurnContext
 from omnigent.server.schemas import (
     CreateResponseRequest,
@@ -502,7 +500,7 @@ _FIXTURES: dict[str, type[HarnessApp]] = {
 }
 
 
-def create_app() -> FastAPI:
+def create_app() -> HarnessApp:
     """
     Build a fixture FastAPI app for whichever subclass the
     ``HARNESS_TEST_FIXTURE`` env var selects.
@@ -520,4 +518,4 @@ def create_app() -> FastAPI:
     fixture_cls = _FIXTURES.get(fixture_name)
     if fixture_cls is None:
         raise ValueError(f"unknown fixture {fixture_name!r}; available: {sorted(_FIXTURES)}")
-    return fixture_cls().build()
+    return fixture_cls()

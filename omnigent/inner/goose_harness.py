@@ -39,14 +39,13 @@ from __future__ import annotations
 import logging
 import os
 
-from fastapi import FastAPI
-
 from omnigent.harness_startup_config import resolve_harness_path
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.goose_executor import GooseExecutor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+from omnigent.runtime.harnesses._scaffold import HarnessApp
 
 _logger = logging.getLogger(__name__)
 
@@ -90,12 +89,11 @@ def _build_goose_executor() -> Executor:
     )
 
 
-def create_app() -> FastAPI:
-    """Build the goose harness's FastAPI app (required entry point).
+def create_app() -> HarnessApp:
+    """Build the goose harness (required entry point).
 
     The wrapped :class:`GooseExecutor` is constructed lazily on the first turn,
     so an absent ``goose`` CLI surfaces as a request-time error rather than an
     app-boot crash.
     """
-    adapter = ExecutorAdapter(executor_factory=_build_goose_executor, harness_label="Goose")
-    return adapter.build()
+    return ExecutorAdapter(executor_factory=_build_goose_executor, harness_label="Goose")

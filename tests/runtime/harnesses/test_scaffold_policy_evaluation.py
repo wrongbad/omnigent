@@ -6,7 +6,7 @@ Verifies:
 
 - ``TurnContext.evaluate_policy`` parks on a Future and emits
   a ``PolicyEvaluationRequestEvent`` SSE event upstream.
-- ``PolicyVerdictEvent`` inbound events resolve the parked Future
+- A verdict resolves the parked Future
   with the correct :class:`PolicyVerdictPayload`.
 - ``_cancel_pending`` cancels outstanding policy evaluation Futures.
 - Stale ``evaluation_id`` on a verdict event silently no-ops.
@@ -20,7 +20,6 @@ from typing import Any
 import pytest
 
 from omnigent.runtime.harnesses._scaffold import (
-    PolicyVerdictEvent,
     PolicyVerdictPayload,
     TurnContext,
 )
@@ -146,9 +145,7 @@ async def test_cancel_pending_cancels_policy_evaluations(_turn_ctx: TurnContext)
 @pytest.mark.asyncio()
 async def test_policy_verdict_event_handler(_turn_ctx: TurnContext) -> None:
     """
-    The scaffold's ``_handle_policy_verdict_event`` converts a
-    :class:`PolicyVerdictEvent` into a :class:`PolicyVerdictPayload`
-    and resolves the correct parked Future.
+    A verdict resolves the parked Future of the evaluation it names.
     """
     ctx = _turn_ctx
     eval_id = "poleval_handler_001"
@@ -159,19 +156,8 @@ async def test_policy_verdict_event_handler(_turn_ctx: TurnContext) -> None:
     )
     await asyncio.sleep(0)
 
-    # Simulate the inbound event that the scaffold handler would deliver.
-    body = PolicyVerdictEvent(
-        type="policy_verdict",
-        evaluation_id=eval_id,
-        action="POLICY_ACTION_ALLOW",
-        reason=None,
-    )
-    verdict = PolicyVerdictPayload(
-        action=body.action,
-        reason=body.reason,
-        data=body.data,
-    )
-    ctx._complete_policy_evaluation(body.evaluation_id, verdict)
+    verdict = PolicyVerdictPayload(action="POLICY_ACTION_ALLOW")
+    ctx._complete_policy_evaluation(eval_id, verdict)
 
     result = await asyncio.wait_for(task, timeout=2.0)
     assert result.action == "POLICY_ACTION_ALLOW", (

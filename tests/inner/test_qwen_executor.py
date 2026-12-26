@@ -8,7 +8,7 @@ Tests cover:
 - run_turn error paths (ACP error response, session-not-found retry reset)
 - Process cleanup (close())
 - Harness registry and alias wiring
-- FastAPI app shape
+- app shape
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from omnigent.inner.executor import (
     TurnComplete,
 )
 from omnigent.inner.qwen_executor import QwenExecutor
+from tests._helpers.acp import harness_client
 
 # ---------------------------------------------------------------------------
 # Construction / attribute defaults
@@ -1158,19 +1159,16 @@ def test_qwen_code_in_harness_aliases() -> None:
 
 
 # ---------------------------------------------------------------------------
-# FastAPI app shape
+# App shape
 # ---------------------------------------------------------------------------
 
 
-def test_qwen_harness_creates_fastapi_app() -> None:
-    """create_app() returns a FastAPI app with at least a /health route."""
+async def test_qwen_harness_create_app_serves_the_harness() -> None:
+    """``create_app()`` builds without the vendor CLI, and answers over ACP."""
     from omnigent.inner.qwen_harness import create_app
 
-    app = create_app()
-    assert app is not None
-    assert hasattr(app, "routes")
-    health_routes = [r for r in app.routes if hasattr(r, "path") and "/health" in r.path]
-    assert len(health_routes) > 0
+    async with harness_client(create_app()) as (client, _):
+        assert (await client.get("/health")).status_code == 200
 
 
 def test_qwen_harness_module_importable() -> None:

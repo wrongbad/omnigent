@@ -1,6 +1,6 @@
 """Tests for the ``harness: kimi`` wrap + the inner ``KimiExecutor``.
 
-Covers the harness registry, FastAPI app shape, env-var-driven
+Covers the harness registry, app shape, env-var-driven
 construction, and the executor's argv / event-translation / run-turn
 flows with the upstream ``kimi`` subprocess stubbed out (so the suite
 passes on machines without the binary).
@@ -34,9 +34,9 @@ from omnigent.inner.kimi_executor import (
     _resolve_kimi_binary,
     _resolve_skills_dirs,
 )
-from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 from omnigent.spec._omnigent_compat import OMNIGENT_HARNESS_ALIASES, OMNIGENT_HARNESSES
+from tests._helpers.acp import harness_client
 
 # ---------------------------------------------------------------------------
 # Registry / allowlist
@@ -61,15 +61,14 @@ def test_kimi_canonical_alias_resolution() -> None:
 
 
 # ---------------------------------------------------------------------------
-# FastAPI app + factory
+# App + factory
 # ---------------------------------------------------------------------------
 
 
-def test_create_app_returns_fastapi_with_required_routes() -> None:
-    app = kimi_harness.create_app()
-    paths = {route.path for route in iter_effective_routes(app.routes)}
-    assert "/health" in paths
-    assert "/v1/sessions/{conversation_id}/events" in paths
+async def test_create_app_serves_the_harness() -> None:
+    """``create_app()`` builds without the vendor CLI or SDK, and answers over ACP."""
+    async with harness_client(kimi_harness.create_app()) as (client, _):
+        assert (await client.get("/health")).status_code == 200
 
 
 def test_executor_factory_reads_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -28,6 +28,7 @@ from omnigent.runtime.harnesses.process_manager import (
 )
 from omnigent.spec.types import AgentSpec, ApiKeyAuth, ExecutorSpec
 from tests.runner.helpers import NullServerClient
+from tests.runtime.harnesses._test_harness import ask
 
 
 def _agent(workspace: Path, skills_filter: str | list[str] = "all") -> AgentSpec:
@@ -244,9 +245,9 @@ async def test_cleanup_releases_codex_before_removing_its_skills(
                 )
             old_client = await manager.get_client("owner", "codex", old_env)
             old_process = manager._entries["owner"].process
-            old_pid = (await old_client.get("/pid")).json()["pid"]
+            old_pid = await ask(old_client, "pid")
             other_client = await manager.get_client("other", "codex")
-            other_pid = (await other_client.get("/pid")).json()["pid"]
+            other_pid = await ask(other_client, "pid")
 
             async def cleanup_after_release(session_id: str) -> None:
                 assert session_id == "owner"
@@ -269,7 +270,7 @@ async def test_cleanup_releases_codex_before_removing_its_skills(
             assert result.status_code == 200, result.text
             assert not old_root.exists()
             assert other_root.is_dir()
-            assert (await other_client.get("/pid")).json()["pid"] == other_pid
+            assert await ask(other_client, "pid") == other_pid
 
             with inference_config_scope({}):
                 new_env = _build_spawn_env_from_spec(
@@ -278,10 +279,8 @@ async def test_cleanup_releases_codex_before_removing_its_skills(
             new_root = registry.codex_skills_dir("owner")
             assert new_root != old_root
             new_client = await manager.get_client("owner", "codex", new_env)
-            assert (await new_client.get("/pid")).json()["pid"] != old_pid
-            assert (await new_client.get("/env/HARNESS_CODEX_SKILLS_DIR")).json() == {
-                "value": str(new_root)
-            }
+            assert await ask(new_client, "pid") != old_pid
+            assert await ask(new_client, "env HARNESS_CODEX_SKILLS_DIR") == str(new_root)
         finally:
             await manager.shutdown()
             await original_cleanup("owner")

@@ -214,6 +214,10 @@ class Transcript:
         self._summaries: dict[str, str] = {}
         self._last_message: str | None = None
 
+    def end_turn(self) -> None:
+        """What comes next is a new answer: nothing sets it off from the last one."""
+        self._last_message = None
+
     def tool_call(self, call_id: str, session_id: str | None = None) -> JsonObject:
         """The merged fields of a tool call, empty if it has not been reported."""
         known = self._tools.get((session_id or self._session_id, call_id))

@@ -7,6 +7,7 @@ silent.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -14,8 +15,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from omnigent.acp import extension as ext
 from omnigent.acp import protocol as acp
-from omnigent.acp.connection import JsonObject
+from omnigent.acp.connection import JsonObject, JsonRpcError
 from omnigent.acp.content import (
     history_prefix,
     image_blocks,
@@ -64,6 +66,8 @@ class PlainAgent(PermissionGate):
         self.heartbeat_interval_s = _HEARTBEAT_INTERVAL_S
         self.capabilities: JsonObject = {}
         self.current_model: str | None = None
+        self.available_models: list[str] = []  # the only ones to use, when not empty
+        self._default_model: str | None = None
         self._inject_instructions = inject_instructions
         self._idle_timeout_s = idle_timeout_s
         self._fresh = True
@@ -72,6 +76,34 @@ class PlainAgent(PermissionGate):
         self._permission_mode = permission_mode
         self._permission_cwd = cwd or "."
         self._init_permission_state()
+
+    def configure(self, launcher: object) -> None:
+        """Take over how the user configured the agent, as its launcher reports it.
+
+        A value of the wrong kind leaves the default, which for permissions is to ask.
+        """
+        if not isinstance(launcher, dict):
+            return
+        name, cwd = launcher.get("name"), launcher.get("cwd")
+        self.model_name = name if isinstance(name, str) and name else self.model_name
+        if isinstance(cwd, str) and cwd:
+            self.cwd = self._permission_cwd = cwd
+        if launcher.get("permissionMode") == "bypassPermissions":
+            self._permission_mode = "bypassPermissions"
+        self._inject_instructions = launcher.get("injectInstructions") is not False
+        idle = launcher.get("idleTimeoutS")
+        if isinstance(idle, (int, float)) and not isinstance(idle, bool):
+            self._idle_timeout_s = idle
+        # The default a cleared pick restores: empty means the agent's own first model.
+        default = launcher.get("defaultModel")
+        default = launcher.get("model") if default is None else default
+        self._default_model = default if isinstance(default, str) and default else None
+        models = launcher.get("availableModels")
+        self.available_models = [str(m) for m in models] if isinstance(models, list) else []
+
+    def forget(self) -> None:
+        """A new session replaces the old one: the next prompt brings the history."""
+        self._fresh = True
 
     # ── Prompts ────────────────────────────────────────────────────
 
@@ -114,18 +146,31 @@ class PlainAgent(PermissionGate):
             current = option.get("currentValue")
             self.current_model = current if isinstance(current, str) else None
             self._first_model = self._first_model or self.current_model
+            default = self._default_model or self._first_model
             return [
-                {"id": value, "displayName": name, "isDefault": value == self._first_model}
+                {"id": value, "displayName": name, "isDefault": value == default}
                 for value, name in select_option_values(option.get("options"))
             ]
         return []
 
-    def model_change(self, wanted: object) -> list[tuple[str, str]]:
-        """The config option to set so the next turn runs on *wanted*, if any."""
-        model = wanted if isinstance(wanted, str) and wanted else self._first_model
-        if self._model_config_id is None or model is None or model == self.current_model:
-            return []
-        return [(self._model_config_id, model)]
+    def model_change(self, wanted: object) -> tuple[str, str] | None:
+        """The config option and value that put the next turn on *wanted*, if it is not.
+
+        :raises JsonRpcError: The user's own list of models does not have it.
+        """
+        model = wanted if isinstance(wanted, str) and wanted else None
+        model = model or self._default_model or self._first_model
+        if model is None or model == self.current_model:
+            return None
+        if self.available_models and model not in self.available_models:
+            raise JsonRpcError(
+                acp.INVALID_PARAMS, f"Model {model!r} is not in this agent's configured list"
+            )
+        if self._model_config_id is None:
+            if self.available_models:
+                raise JsonRpcError(acp.INVALID_PARAMS, "the agent offers no choice of model")
+            return None
+        return self._model_config_id, model
 
     # ── Silence ────────────────────────────────────────────────────
 
@@ -152,9 +197,13 @@ class PlainAgent(PermissionGate):
         """The outcome of a permission request. Without a policy verdict, a refusal."""
 
         async def evaluate(phase: str, data: JsonObject) -> _Verdict:
-            verdict = await client.evaluate_policy(phase, data, f"poleval_{uuid.uuid4().hex}")
+            try:
+                verdict = await client.evaluate_policy(phase, data, f"poleval_{uuid.uuid4().hex}")
+            except asyncio.CancelledError:  # the turn was interrupted
+                verdict = None
             action = verdict.get("action") if verdict is not None else None
-            return _Verdict(action=action or "POLICY_ACTION_DENY")
+            known = isinstance(action, str) and action in ext.POLICY_ACTIONS
+            return _Verdict(action=str(action) if known else "POLICY_ACTION_DENY")
 
         async def choose(
             tool_name: str, tool_input: JsonObject, options: Sequence[str]

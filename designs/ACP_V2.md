@@ -19,8 +19,10 @@ runner ── AcpClient ──ACP v2──► harness process
   one extension, and no harness.
 - **Every harness process is an ACP v2 agent.** `omnigent/acp/agent.py` serves any
   `HarnessApp`, and so any `Executor`. The harnesses moved together; none was rewritten.
-- **An agent that speaks v2 is a command.** The process that sandboxes and launches it
-  passes messages through and translates nothing.
+- **An agent that speaks v2 is a command.** The relay (`omnigent/inner/acp_relay.py`)
+  launches it, in its sandbox and with its own environment, and passes messages through.
+  It changes `initialize` only: the runner's extension is not offered to the agent, the
+  agent's claim to it is removed, and the user's settings for it are added.
 - **ACP v1 stops at the edge.** `AcpExecutor` is the v1-to-v2 shim. The client has no v1.
 
 Dropping a harness's adapter means deleting its executor and registering its command.
@@ -66,6 +68,8 @@ client that ignores it still reads the session correctly.
   that failed closed before (`omnigent/policies/types.py`). Agents without the extension
   ask with `session/request_permission`, which runs the same gate the v1 client used
   (`omnigent/acp/permissions.py`): a call it cannot identify is refused.
+- **The extension is trust.** A harness that has it judges its own tool calls and runs
+  Omnigent's tools, so the relay never grants it to an agent it launched.
 - **Approval is one option.** Only the offered allow option approves. A dismissed or lost
   request does not.
 - **One session per process.** Its id is the conversation's.
@@ -85,13 +89,24 @@ Done:
   `create_app()` returns its `HarnessApp`, unbuilt.
 - The policy gate the v1 client had is shared (`omnigent/acp/permissions.py`).
 
+- An agent that speaks v2 itself runs from an `acp.agents` row with `protocol_version: 2`.
+  One that answers with v1 gets the v1 shim, on the same connection.
+
 Next, in this order:
 
-1. Agents that speak v2 themselves: a `protocol_version: 2` choice on an `acp.agents`
-   row, and the relay that sandboxes the agent and passes its messages through.
-2. Turns that the agent starts itself: `AcpClient.on_agent_turn` exists, and the runner
+1. Turns that the agent starts itself: `AcpClient.on_agent_turn` exists, and the runner
    does not listen to it yet, so such output waits for the next message.
-3. Goose, Qwen and Kimi each keep their own v1 client. Fold them into `AcpExecutor`.
+2. Goose, Qwen and Kimi each keep their own v1 client. Fold them into `AcpExecutor`.
+
+Known gaps of v2 agents behind the relay:
+
+- No Omnigent tools. The v1 shim lends them through an MCP server in the harness process;
+  the relay would have to host the same server and route its calls to the runner.
+- An agent that needs `auth/login` fails with its own error; log in with its CLI.
+- Omnigent's instructions go before the first message, also where the agent advertises
+  `session.systemPrompt`.
+- If the agent crashes, the turn breaks and the agent's stderr goes to the harness log.
+  The next message starts a new session that brings the history along.
 
 Kept on purpose, or not yet removed:
 
@@ -102,7 +117,8 @@ Kept on purpose, or not yet removed:
 - **`HarnessApp` and `ExecutorAdapter`** hold the turn logic the bridge serves.
 
 Tested here: the bridge, the client, the policy boundary, and real harness subprocesses
-over both kinds of socket, with stand-in executors. The harness modules are tested as far
+over both kinds of socket, with stand-in executors; and a stand-in v2 agent as a child
+process behind the relay (`tests/_fixtures/acp_v2_agent.py`). The harness modules are tested as far
 as building, serving and reading their configuration. No vendor CLI or account was
 available, so no harness has run a real turn over ACP v2: check claude-sdk, codex,
 openai-agents, pi, cursor, copilot, antigravity, goose, qwen, kimi, hermes, genie, acp and

@@ -485,6 +485,20 @@ Then run it with `omni run --harness acp:openclaw` or select `OpenClaw` in the
 app. See the [OpenClaw integration guide](openclaw.md) for registry import,
 Gateway setup, and compatibility details.
 
+Agents are driven over ACP v1 by default. For one that speaks ACP v2, set
+`protocol_version: 2` on its entry: Omnigent then talks to it directly, which adds
+messages into running work and output after a turn has ended. An agent that answers
+with v1 is driven over v1 all the same. ACP v2 is still a preview, and Omnigent does
+not lend its own tools to v2 agents yet, whatever `omnigent_mcp` says.
+
+```yaml
+acp:
+  agents:
+    - name: My Agent
+      command: my-agent --acp
+      protocol_version: 2
+```
+
 To offer a curated model picker for a custom ACP agent, explicitly reference a
 named provider in its agent spec:
 

@@ -535,25 +535,20 @@ class AcpExecutor(PermissionGate, Executor):
     # Low-level ACP transport
     # ------------------------------------------------------------------
 
-    async def _start_process(self) -> None:
-        """Start the configured ACP agent as an asyncio subprocess.
+    async def launch(self) -> asyncio.subprocess.Process:
+        """Start the configured ACP agent, in its sandbox and with its own environment.
 
-        The StreamReader limit is raised to 16 MiB so a large ``session/new``
-        response or tool-output line can't hit the default 64 KiB per-line cap.
+        The caller reads its stdout. The StreamReader limit is raised to 16 MiB so a
+        large ``session/new`` response or tool-output line can't hit the default 64 KiB
+        per-line cap.
         """
         # Re-validate cwd before every spawn and respawn: the workspace may have
         # been deleted after __init__, and this error flows through
-        # _startup_error_message so the UI also shows the harness-log path.
+        # startup_error_message so the UI also shows the harness-log path.
         _resolve_policy_cwd(self._cwd, self._os_env, session_id=self._session_id)
         # Relative paths also require an available inherited process directory.
         if not os.path.isabs(self._cwd):
             _resolve_policy_cwd(None, self._os_env, session_id=self._session_id)
-        # Reset handshake state: this may be a restart after the previous
-        # subprocess died. ``_initialized`` is a one-way latch.
-        self._initialized = False
-        self._image_supported = False
-        self._authenticated = False
-        self._auth_advertisement = {}
         env = self._build_spawn_env()
         launch_path, argv = self._sandbox_launch(tuple(env.keys()))
         _STREAM_LIMIT = 16 * 1024 * 1024
@@ -570,8 +565,19 @@ class AcpExecutor(PermissionGate, Executor):
             # and without a group boundary teardown reaches only the wrapper.
             **_proc.spawn_kwargs(),
         )
-        self._reader_task = asyncio.create_task(self._read_stdout())
         self._stderr_task = asyncio.create_task(self._read_stderr())
+        return self._proc
+
+    async def _start_process(self) -> None:
+        """Start the agent and the reader that serves its ACP v1 session."""
+        # This may be a restart after the previous subprocess died, and
+        # ``_initialized`` is a one-way latch.
+        self._initialized = False
+        self._image_supported = False
+        self._authenticated = False
+        self._auth_advertisement = {}
+        await self.launch()
+        self._reader_task = asyncio.create_task(self._read_stdout())
 
     def _sandbox_launch(self, spawn_env_names: tuple[str, ...]) -> tuple[str, list[str]]:
         """Return ``(launch_path, argv)`` — sandbox launcher or the bare binary.
@@ -613,7 +619,21 @@ class AcpExecutor(PermissionGate, Executor):
             sandbox = with_spawn_env_allowlist(sandbox, spawn_env_names)
             return create_exec_launcher(binary, sandbox, cwd=str(cwd)), rest
 
-    def _startup_error_message(self, exc: BaseException) -> str:
+    def launcher_details(self) -> dict[str, Any]:
+        """How the user configured this agent, for a client that drives it itself."""
+        config = self._config
+        return {
+            "name": config.name,
+            "cwd": str(Path(self._cwd or os.getcwd()).resolve(strict=False)),
+            "permissionMode": config.permission_mode,
+            "injectInstructions": config.inject_system_prompt,
+            "idleTimeoutS": _PROMPT_TIMEOUT_SECONDS,
+            "model": config.model,
+            "defaultModel": config.default_model,
+            "availableModels": list(config.available_models),
+        }
+
+    def startup_error_message(self, exc: BaseException) -> str:
         """Describe a handshake failure, quoting the agent's own stderr.
 
         Builds on :func:`describe_exception` (which keeps a bare
@@ -1605,7 +1625,7 @@ class AcpExecutor(PermissionGate, Executor):
         except (HarnessSandboxPreparationError, HarnessSandboxValidationError):
             raise
         except Exception as exc:  # noqa: BLE001
-            yield ExecutorError(message=self._startup_error_message(exc), retryable=False)
+            yield ExecutorError(message=self.startup_error_message(exc), retryable=False)
             return
 
         # Apply a ``/model`` pick to the live session before prompting, so the

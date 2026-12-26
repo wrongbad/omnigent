@@ -31,6 +31,8 @@ Env vars read at startup:
   strip from the spawn env handed to the vendor CLI (operator-declared, e.g.
   dummy tokens for other providers that would activate the CLI's built-ins).
   Names only — unset means no scrubbing.
+- ``HARNESS_ACP_PROTOCOL_VERSION``: ``"2"`` for an agent that speaks ACP v2 itself: this
+  process then launches it and relays (:mod:`omnigent.inner.acp_relay`). Defaults to ``1``.
 - ``HARNESS_ACP_SESSION_ID_MODE``: ``server`` (default) or ``client``.
 - ``HARNESS_ACP_SEND_MODEL``: ``"1"`` to send the model in ``session/new``.
 - ``HARNESS_ACP_OMNIGENT_MCP``: ``"0"`` to disable Omnigent's MCP relay;
@@ -61,8 +63,8 @@ import os
 from omnigent.cli_invocation import cli_invocation
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
+from omnigent.inner.acp_relay import RelayHarness
 from omnigent.inner.datamodel import OSEnvSpec
-from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.runtime.harnesses._scaffold import HarnessApp
@@ -75,6 +77,7 @@ _ENV_MODEL = "HARNESS_ACP_MODEL"
 _ENV_DEFAULT_MODEL = "HARNESS_ACP_DEFAULT_MODEL"
 _ENV_MODEL_LIST = "HARNESS_ACP_MODEL_LIST"
 _ENV_ENV_UNSET = "HARNESS_ACP_ENV_UNSET"
+_ENV_PROTOCOL_VERSION = "HARNESS_ACP_PROTOCOL_VERSION"
 _ENV_SESSION_ID_MODE = "HARNESS_ACP_SESSION_ID_MODE"
 _ENV_SEND_MODEL = "HARNESS_ACP_SEND_MODEL"
 _ENV_OMNIGENT_MCP = "HARNESS_ACP_OMNIGENT_MCP"
@@ -119,7 +122,7 @@ def _resolve_os_env() -> OSEnvSpec:
     return resolve_harness_os_env(_ENV_OS_ENV)
 
 
-def _build_acp_executor(extension: AcpExtension = NO_ACP_EXTENSION) -> Executor:
+def _build_acp_executor(extension: AcpExtension = NO_ACP_EXTENSION) -> AcpExecutor:
     """Construct an :class:`AcpExecutor` from env-var config (lazily, on first turn).
 
     :param extension: Vendor behavior to inject, from the calling wrap. Defaults
@@ -172,6 +175,8 @@ def create_app(extension: AcpExtension = NO_ACP_EXTENSION) -> HarnessApp:
     :returns: The app the runner serves.
     """
     label = os.environ.get(_ENV_NAME, "").strip() or "ACP agent"
+    if os.environ.get(_ENV_PROTOCOL_VERSION, "").strip() == "2":
+        return RelayHarness(lambda: _build_acp_executor(extension), label=label)
     return ExecutorAdapter(
         executor_factory=lambda: _build_acp_executor(extension), harness_label=label
     )

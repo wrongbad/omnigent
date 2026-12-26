@@ -9,7 +9,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from omnigent.acp.protocol import (
@@ -49,6 +49,10 @@ class JsonRpcError(Exception):
 
 class ConnectionClosed(ConnectionError):
     """The peer is gone, so a request sent to it has no answer."""
+
+
+class MessageTooLong(ValueError):
+    """The peer sent a line over the size limit."""
 
 
 class JsonRpcConnection:
@@ -165,20 +169,11 @@ class JsonRpcConnection:
         self._writer.write(json.dumps(message, separators=(",", ":")).encode("ascii") + b"\n")
 
     async def _read_loop(self) -> None:
-        buffer = bytearray()
-        searched = 0
         try:
-            while chunk := await self._reader.read(_READ_CHUNK_BYTES):
-                buffer += chunk
-                start = 0
-                while (end := buffer.find(b"\n", max(start, searched))) >= 0:
-                    self._handle_line(bytes(buffer[start:end]))
-                    start = end + 1
-                del buffer[:start]
-                searched = len(buffer)
-                if searched > self._max_message_bytes:
-                    _logger.error("%s sent a message over the size limit", self._name)
-                    return
+            async for line in read_lines(self._reader, self._max_message_bytes):
+                self._handle_line(line)
+        except MessageTooLong:
+            _logger.error("%s sent a message over the size limit", self._name)
         except (ConnectionError, OSError):
             _logger.debug("reading from %s failed", self._name, exc_info=True)
         finally:
@@ -268,6 +263,27 @@ class JsonRpcConnection:
     def _respond_error(self, request_id: str | int | None, error: JsonRpcError) -> None:
         with contextlib.suppress(ConnectionClosed):
             self._write({"jsonrpc": "2.0", "id": request_id, "error": error.to_object()})
+
+
+async def read_lines(
+    reader: asyncio.StreamReader, max_bytes: int = MAX_MESSAGE_BYTES
+) -> AsyncIterator[bytes]:
+    """The lines of *reader*, each with its newline.
+
+    :raises MessageTooLong: A line grew past *max_bytes*.
+    """
+    buffer = bytearray()
+    searched = 0
+    while chunk := await reader.read(_READ_CHUNK_BYTES):
+        buffer += chunk
+        start = 0
+        while (end := buffer.find(b"\n", max(start, searched))) >= 0:
+            yield bytes(buffer[start : end + 1])
+            start = end + 1
+        del buffer[:start]
+        searched = len(buffer)
+        if searched > max_bytes:
+            raise MessageTooLong
 
 
 def method_not_found(method: str) -> JsonRpcError:

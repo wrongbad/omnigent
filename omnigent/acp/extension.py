@@ -43,8 +43,21 @@ INTERRUPT = "_ai.omnigent/session/interrupt"
 MCP_STATUS = "_ai.omnigent/mcp/status"
 MCP_RECONNECT = "_ai.omnigent/mcp/reconnect"
 
+# The verdicts of POLICY_EVALUATE. Any other answer is no verdict, and never an allow.
+POLICY_ACTIONS = frozenset(
+    {
+        "POLICY_ACTION_ALLOW",
+        "POLICY_ACTION_ASK",
+        "POLICY_ACTION_DENY",
+        "POLICY_ACTION_UNSPECIFIED",
+    }
+)
+
 # initialize: the per-spawn token, where the transport itself is not private.
 META_AUTH_TOKEN = "ai.omnigent/authToken"
+# initialize result: how the user configured an agent that the relay launched. The relay
+# writes it, and removes whatever the agent itself put there.
+META_LAUNCHER = "ai.omnigent/launcher"
 # session/new: the conversation the harness process was started for.
 META_CONVERSATION_ID = "ai.omnigent/conversationId"
 # session/prompt: the whole CreateResponseRequest. ``prompt`` holds the same message as

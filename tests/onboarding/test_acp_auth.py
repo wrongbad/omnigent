@@ -68,6 +68,22 @@ def test_omnigent_mcp_requires_boolean(value: object) -> None:
         )
 
 
+@pytest.mark.parametrize(("raw", "version"), [(None, 1), (1, 1), (2, 2)])
+def test_protocol_version_round_trips(raw: int | None, version: int) -> None:
+    row = {"name": "Native", "command": "native --acp"}
+    row |= {} if raw is None else {"protocol_version": raw}
+    entries = acp_agents({"acp": {"agents": [row]}})
+    assert entries[0].protocol_version == version
+    assert acp_agents(acp_agents_settings(entries)) == entries
+
+
+@pytest.mark.parametrize("raw", [0, 3, "2", True, 2.5])
+def test_protocol_version_refuses_anything_else(raw: object) -> None:
+    row = {"name": "Native", "command": "native --acp", "protocol_version": raw}
+    with pytest.raises(ValueError, match="protocol_version must be 1 or 2"):
+        acp_agents({"acp": {"agents": [row]}})
+
+
 def test_env_passthrough_parses_and_round_trips() -> None:
     """Declared names survive parse → persist, so the config is stable."""
     entries = acp_agents(

@@ -15,7 +15,6 @@ from typing import Any
 import httpx
 from jsonschema import Draft202012Validator
 
-from omnigent.acp.agent import HarnessAgent
 from omnigent.acp.client import AcpClient
 from omnigent.acp.http_facade import AcpHarnessTransport
 from omnigent.acp.plain import PlainAgent
@@ -143,7 +142,7 @@ async def harness_client(
     client_token: str | None = None,
 ) -> AsyncIterator[tuple[httpx.AsyncClient, Traffic]]:
     """The runner's client of *harness*, served over ACP v2 as its process would."""
-    agent = HarnessAgent(harness, conversation_id, auth_token=auth_token)
+    agent = harness.acp_agent(conversation_id, name="harness", auth_token=auth_token)
     async with agent_client(
         agent.serve,
         conversation_id,

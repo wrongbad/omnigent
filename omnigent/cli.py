@@ -9275,6 +9275,8 @@ def _materialize_harness_launcher_file(
             agent_dict["session_id_mode"] = acp_agent.session_id_mode
         if acp_agent.send_model:
             agent_dict["send_model"] = acp_agent.send_model
+        if acp_agent.protocol_version != 1:
+            agent_dict["protocol_version"] = acp_agent.protocol_version
         if not acp_agent.omnigent_mcp:
             agent_dict["omnigent_mcp"] = acp_agent.omnigent_mcp
         if acp_agent.env_passthrough:

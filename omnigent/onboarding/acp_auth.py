@@ -68,6 +68,8 @@ class AcpAgentEntry:
         authenticates with, so an agent that reads one must name it here or it
         starts unauthenticated. Names only — values are read from the host
         environment at spawn, never stored in the config file.
+    :param protocol_version: The ACP version to offer the agent: 1, or 2 for an agent
+        that speaks v2 itself. One that answers with v1 is driven over v1 all the same.
     """
 
     slug: str
@@ -80,6 +82,7 @@ class AcpAgentEntry:
     inject_system_prompt: bool = True
     env_passthrough: tuple[str, ...] = ()
     workspace_file_mentions: bool = False
+    protocol_version: int = 1
 
 
 def slugify(name: str) -> str:
@@ -126,6 +129,18 @@ def parse_env_passthrough(raw: object) -> tuple[str, ...]:
         if name not in names:
             names.append(name)
     return tuple(names)
+
+
+def parse_protocol_version(raw: object) -> int:
+    """The ACP version an agent row asks for; ``None`` means 1.
+
+    :raises ValueError: It is neither 1 nor 2.
+    """
+    if raw is None:
+        return 1
+    if isinstance(raw, bool) or raw not in (1, 2):
+        raise ValueError("acp agent protocol_version must be 1 or 2")
+    return int(raw)
 
 
 def acp_agents(config: dict[str, object] | None = None) -> list[AcpAgentEntry]:
@@ -184,6 +199,7 @@ def acp_agents(config: dict[str, object] | None = None) -> list[AcpAgentEntry]:
                 inject_system_prompt=inject_system_prompt,
                 workspace_file_mentions=raw.get("workspace_file_mentions") is True,
                 env_passthrough=parse_env_passthrough(raw.get("env_passthrough")),
+                protocol_version=parse_protocol_version(raw.get("protocol_version")),
             )
         )
     return entries
@@ -250,6 +266,8 @@ def acp_agents_settings(entries: list[AcpAgentEntry]) -> dict[str, object]:
             item["workspace_file_mentions"] = True
         if e.env_passthrough:
             item["env_passthrough"] = list(e.env_passthrough)
+        if e.protocol_version != 1:
+            item["protocol_version"] = e.protocol_version
         agents.append(item)
     return {ACP_CONFIG_KEY: {_AGENTS_FIELD: agents}}
 

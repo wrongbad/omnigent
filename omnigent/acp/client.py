@@ -152,11 +152,18 @@ class AcpClient:
             raise JsonRpcError(acp.METHOD_NOT_FOUND, "the agent has no sessions")
         self._extended = ext.advertised(capabilities)
         self.plain.capabilities = capabilities
+        self.plain.configure(acp.meta_value(capabilities, ext.META_LAUNCHER))
         setup: JsonObject = {"cwd": self.plain.cwd or os.getcwd(), "mcpServers": []}
         if self._session_id is not None:
-            # Reconnected to a process that kept the session.
-            await conn.request(acp.SESSION_RESUME, {"sessionId": self._session_id, **setup})
-            return
+            resume = {"sessionId": self._session_id, **setup}
+            try:
+                await conn.request(acp.SESSION_RESUME, resume)
+                return
+            except JsonRpcError:
+                if self._extended:
+                    raise
+                _logger.warning("the agent lost its session; starting another")
+                self.plain.forget()
         setup["_meta"] = {ext.META_CONVERSATION_ID: self.conversation_id}
         answer = await conn.request(acp.SESSION_NEW, setup)
         session_id = answer.get("sessionId") if isinstance(answer, dict) else None
@@ -294,17 +301,9 @@ class AcpClient:
     async def _prompt_plain(self, conn: JsonRpcConnection, turn: Turn, body: JsonObject) -> None:
         heartbeat = self._spawn(self._keep_alive(turn))
         try:
-            for config_id, value in self.plain.model_change(body.get("model_override")):
-                answer = await conn.request(
-                    acp.SET_CONFIG_OPTION,
-                    {
-                        "sessionId": self._session_id,
-                        "configId": config_id,
-                        "type": "id",
-                        "value": value,
-                    },
-                )
-                self._note_config_options(answer.get("configOptions"))
+            change = self.plain.model_change(body.get("model_override"))
+            if change is not None:
+                await self._select_model(conn, *change)
             await self._send_plain(conn, self.plain.prompt(body))
             self._accept(turn)
         except JsonRpcError as exc:
@@ -314,6 +313,22 @@ class AcpClient:
         finally:
             if turn.finished:
                 heartbeat.cancel()
+
+    async def _select_model(self, conn: JsonRpcConnection, config_id: str, model: str) -> None:
+        """Switch the agent to *model*. Only a curated list makes a failure the turn's."""
+        change = {"configId": config_id, "type": "id", "value": model}
+        try:
+            answer = await conn.request(
+                acp.SET_CONFIG_OPTION, {"sessionId": self._session_id, **change}
+            )
+        except JsonRpcError as exc:
+            if self.plain.available_models:
+                raise
+            _logger.warning("the agent refused model %s: %s", model, exc)
+            return
+        self._note_config_options(answer.get("configOptions"))
+        if self.plain.available_models and self.plain.current_model != model:
+            raise JsonRpcError(acp.INVALID_PARAMS, f"the agent did not select model {model!r}")
 
     async def _prompt_into(self, conn: JsonRpcConnection, turn: Turn, body: JsonObject) -> None:
         """Prompt a plain agent that is at work. It takes the message now or holds it."""
@@ -388,8 +403,9 @@ class AcpClient:
                 turn.cancelled = turn.finished
             return outcome
         conn.notify(acp.SESSION_CANCEL, {"sessionId": self._session_id})
-        for future in self._pending_answers.values():
-            future.cancel()
+        for futures in (self._pending_verdicts, self._pending_answers):
+            for future in futures.values():
+                future.cancel()
         return "interrupted"
 
     async def abandon(self, turn: Turn) -> None:
@@ -526,6 +542,7 @@ class AcpClient:
             if asker is turn:
                 self._settle_question(elicitation_id, None)
         turn.finish(idle, usage)
+        self._transcript.end_turn()
 
     def _note_config_options(self, options: object) -> None:
         models = self.plain.note_config_options(options)
@@ -663,7 +680,10 @@ class AcpClient:
                 self._on_update(
                     str(self._session_id), {**call, "sessionUpdate": "tool_call_update"}
                 )
-            return {"outcome": await self.plain.decide_permission(self, params)}
+            outcome = await self.plain.decide_permission(self, params)
+            if self._foreground is None or self._foreground.cancelled:
+                outcome = {"outcome": "cancelled"}
+            return {"outcome": outcome}
         result = await self.ask(*card)
         wanted = {"accept": "allow_once", "decline": "reject_once"}.get(result.action)
         for option in params.get("options") or []:

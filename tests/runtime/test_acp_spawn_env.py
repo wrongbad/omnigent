@@ -141,6 +141,19 @@ def test_send_model_flag_forwarded(_isolate_config: Path) -> None:
     assert env["HARNESS_ACP_SEND_MODEL"] == "1"
 
 
+@pytest.mark.parametrize(("row", "sent"), [({}, None), ({"protocol_version": 2}, "2")])
+def test_protocol_version_forwarded(
+    _isolate_config: Path, row: dict[str, int], sent: str | None
+) -> None:
+    """Configured or embedded, only an agent said to speak v2 is offered v2."""
+    agent = {"name": "Native", "command": "native --acp", **row}
+    _write_acp_config(_isolate_config, agents=[agent])
+    configured = _build_acp_spawn_env(_make_spec(harness="acp:native"))
+    embedded = _build_acp_spawn_env(_make_spec(harness="acp:native", acp_agent=agent))
+    assert configured.get("HARNESS_ACP_PROTOCOL_VERSION") == sent
+    assert embedded.get("HARNESS_ACP_PROTOCOL_VERSION") == sent
+
+
 def test_omnigent_mcp_flag_forwarded(_isolate_config: Path) -> None:
     _write_acp_config(_isolate_config)
     env = _build_acp_spawn_env(_make_spec(harness="acp:openclaw"))

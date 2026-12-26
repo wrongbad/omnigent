@@ -2664,14 +2664,14 @@ def test_stderr_ring_is_bounded_and_lines_are_capped() -> None:
 
     ex._recent_stderr.clear()
     ex._recent_stderr.append("x" * 10_000)
-    msg = ex._startup_error_message(TimeoutError())
+    msg = ex.startup_error_message(TimeoutError())
     assert len(msg) < 2_000, "a single huge stderr line must not dominate the error"
 
 
 def test_startup_error_names_the_exception_type_when_str_is_empty() -> None:
     """No stderr and an empty ``str(exc)`` still yields something actionable."""
     ex = AcpExecutor(AcpAgentConfig(command="x", name="A"))
-    assert "TimeoutError" in ex._startup_error_message(TimeoutError())
+    assert "TimeoutError" in ex.startup_error_message(TimeoutError())
 
 
 # ---------------------------------------------------------------------------

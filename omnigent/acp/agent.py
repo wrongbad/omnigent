@@ -67,21 +67,18 @@ _logger = logging.getLogger(__name__)
 # interrupts below this, so it only stops a wedged one from holding the next message.
 _CANCELLED_TURN_GRACE_S = 5.0
 
-_POLICY_ACTIONS = frozenset(
-    {
-        "POLICY_ACTION_ALLOW",
-        "POLICY_ACTION_ASK",
-        "POLICY_ACTION_DENY",
-        "POLICY_ACTION_UNSPECIFIED",
-    }
-)
-
 _ALLOW_OPTION = "allow"
 _REJECT_OPTION = "reject"
 
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:16]}"
+
+
+def token_accepted(params: JsonObject, required: str | None) -> bool:
+    """Whether an ``initialize`` presents the token the transport needs, if any."""
+    presented = str(acp.meta_value(params, ext.META_AUTH_TOKEN) or "")
+    return not required or hmac.compare_digest(presented.encode(), required.encode())
 
 
 class HarnessAgent:
@@ -237,10 +234,7 @@ class _AgentConnection:
         info = params.get("info")
         if version == acp.PROTOCOL_VERSION and not isinstance(info, dict):
             raise JsonRpcError(acp.INVALID_PARAMS, "info is required")
-        token = self._agent.auth_token
-        if token and not hmac.compare_digest(
-            str(acp.meta_value(params, ext.META_AUTH_TOKEN) or "").encode(), token.encode()
-        ):
+        if not token_accepted(params, self._agent.auth_token):
             raise JsonRpcError(acp.AUTHENTICATION_REQUIRED, "Authentication required")
         self._initialized = True
         self._extended = ext.advertised(params.get("capabilities"))
@@ -725,7 +719,7 @@ class _AgentConnection:
                 problem = f"The policy evaluation failed: {exc.message}"
             else:
                 action = verdict.get("action") if isinstance(verdict, dict) else None
-                if isinstance(action, str) and action in _POLICY_ACTIONS:
+                if isinstance(action, str) and action in ext.POLICY_ACTIONS:
                     reason, data = verdict.get("reason"), verdict.get("data")
                     turn.ctx._complete_policy_evaluation(
                         event.evaluation_id,

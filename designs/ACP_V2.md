@@ -68,6 +68,9 @@ client that ignores it still reads the session correctly.
   that failed closed before (`omnigent/policies/types.py`). Agents without the extension
   ask with `session/request_permission`, which runs the same gate the v1 client used
   (`omnigent/acp/permissions.py`): a call it cannot identify is refused.
+  A verdict that is missing, unknown or an error refuses the call. Over v1 it goes to the
+  user's approval card instead, and with `bypassPermissions` it is allowed. That is how v1
+  was before this work, and it is unchanged.
 - **The extension is trust.** A harness that has it judges its own tool calls and runs
   Omnigent's tools, so the relay never grants it to an agent it launched.
 - **Approval is one option.** Only the offered allow option approves. A dismissed or lost
@@ -92,11 +95,21 @@ Done:
 - An agent that speaks v2 itself runs from an `acp.agents` row with `protocol_version: 2`.
   One that answers with v1 gets the v1 shim, on the same connection.
 
-Next, in this order:
+- A turn that the agent starts itself, as when a background job finishes, runs in the
+  runner like any other: it shows as it happens, takes messages and can be stopped.
 
-1. Turns that the agent starts itself: `AcpClient.on_agent_turn` exists, and the runner
-   does not listen to it yet, so such output waits for the next message.
-2. Goose, Qwen and Kimi each keep their own v1 client. Fold them into `AcpExecutor`.
+Next:
+
+1. Goose, Qwen and Kimi each keep their own v1 client. Fold them into `AcpExecutor`.
+
+What an agent does between turns:
+
+- Updates without a turn are kept (500 at most) and shown at the start of the next one.
+- A `running` state without a prompt starts a turn. The process manager tells the runner,
+  which claims it with `{"type": "agent_turn"}` once the session is free. A message that
+  comes first claims it instead, and joins that work.
+- While `background` lists anything, the idle reaper leaves the process alone. The session
+  still shows as idle, so a headless client may leave before the background work reports.
 
 Known gaps of v2 agents behind the relay:
 
@@ -118,7 +131,8 @@ Kept on purpose, or not yet removed:
 
 Tested here: the bridge, the client, the policy boundary, and real harness subprocesses
 over both kinds of socket, with stand-in executors; and a stand-in v2 agent as a child
-process behind the relay (`tests/_fixtures/acp_v2_agent.py`). The harness modules are tested as far
+process behind the relay (`tests/_fixtures/acp_v2_agent.py`), up to and including the
+runner (`tests/runner/test_native_acp_agent.py`). The harness modules are tested as far
 as building, serving and reading their configuration. No vendor CLI or account was
 available, so no harness has run a real turn over ACP v2: check claude-sdk, codex,
 openai-agents, pi, cursor, copilot, antigravity, goose, qwen, kimi, hermes, genie, acp and

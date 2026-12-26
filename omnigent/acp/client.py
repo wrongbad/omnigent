@@ -248,6 +248,11 @@ class AcpClient:
             raise
         return turn
 
+    @property
+    def unclaimed_turn(self) -> bool:
+        """Whether the agent started a turn that nobody has claimed."""
+        return self._unclaimed is not None
+
     def claim_turn(self) -> Turn | None:
         """Take over the turn the agent started on its own, if there is one."""
         turn, self._unclaimed = self._unclaimed, None

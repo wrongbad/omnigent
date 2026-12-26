@@ -1375,6 +1375,10 @@ def _history_message_from_body(body: _JsonObject) -> _JsonObject:
     }
 
 
+# The body of a turn that takes up work the agent started on its own.
+_AGENT_TURN = "agent_turn"
+
+
 def _wrap_as_message_event(body: _JsonObject) -> _JsonObject:
     """
     Adapt a ``CreateResponseRequest``-shaped body into a
@@ -6091,7 +6095,7 @@ def create_runner_app(
                 arm_subagent_child_start_timeout(
                     conv_id, acceptance=native_acceptance, request=acceptance_request
                 )
-        if inbox_recovery_checked:
+        if inbox_recovery_checked and not _agent_turn_waiting(conv_id):
             return
         try:
             loop = asyncio.get_running_loop()
@@ -6451,6 +6455,19 @@ def create_runner_app(
     if process_manager is not None and hasattr(process_manager, "set_respawn_hook"):
         process_manager.set_respawn_hook(_resync_turn_state_on_harness_respawn)
 
+    def _on_agent_turn(session_id: str) -> None:
+        """An agent went to work on its own, as when a background job finished."""
+        _task = asyncio.create_task(_check_and_start_next_turn(session_id))
+        _background_tasks.add(_task)
+        _task.add_done_callback(_background_tasks.discard)
+
+    def _agent_turn_waiting(session_id: str) -> bool:
+        has_agent_turn = getattr(process_manager, "has_agent_turn", None)
+        return has_agent_turn is not None and has_agent_turn(session_id)
+
+    if process_manager is not None and hasattr(process_manager, "set_agent_turn_hook"):
+        process_manager.set_agent_turn_hook(_on_agent_turn)
+
     async def _claude_prompt_bridge_dir(session_id: str) -> Path:
         """Resolve the bridge label before inspecting a native prompt."""
         from omnigent.harnesses.claude_native.bridge import bridge_dir_for_bridge_id
@@ -6687,6 +6704,17 @@ def create_runner_app(
                 return
 
             buf = _session_message_buffers.get(session_id)
+            if not buf and _agent_turn_waiting(session_id):
+                _begin_turn_slot(session_id)
+                _publish_turn_status(session_id, "running")
+                _agent_turn_task = asyncio.create_task(
+                    _run_turn_bg({"type": _AGENT_TURN}, session_id),
+                    name=f"turn-agent-{session_id}",
+                )
+                _active_turns[session_id] = _agent_turn_task
+                _agent_turn_task.add_done_callback(_background_tasks.discard)
+                _background_tasks.add(_agent_turn_task)
+                return
             if not buf:
                 _rewake_parent_if_inbox_stranded(session_id)
                 return
@@ -7990,7 +8018,7 @@ def create_runner_app(
         )
 
         harness_body: _JsonObject = {
-            "type": "message",
+            "type": _AGENT_TURN if msg_body.get("type") == _AGENT_TURN else "message",
             "role": "user",
             "model": msg_body.get("model", ""),
             FACTORY_ROLE_AUTOMATION_KEY: msg_body.get(FACTORY_ROLE_AUTOMATION_KEY) is True,
@@ -8587,8 +8615,14 @@ def create_runner_app(
         # earlier stream; only exits observed from here on can end this one.
         _required_terminal_exit_errors.pop(conv_id, None)
         _clean_terminal_exit_responses.pop(conv_id, None)
+        agent_turn = body.get("type") == _AGENT_TURN
         try:
-            client = await manager.get_client(conv_id, harness_name, env=spawn_env)
+            # A turn the agent started lives in the process it has: never respawn for it.
+            client = await (
+                manager.get_client(conv_id, "any")
+                if agent_turn
+                else manager.get_client(conv_id, harness_name, env=spawn_env)
+            )
         except RuntimeError as exc:
             return JSONResponse(
                 status_code=503,
@@ -8812,9 +8846,12 @@ def create_runner_app(
                                     )
             if not _owns_live_turn():
                 return
-            event_body, restart_notice = await host_restart_notices.apply(
-                conv_id, harness_name, _wrap_as_message_event(_instr_body)
-            )
+            event_body: _JsonObject = {"type": _AGENT_TURN}
+            restart_notice = None
+            if not agent_turn:
+                event_body, restart_notice = await host_restart_notices.apply(
+                    conv_id, harness_name, _wrap_as_message_event(_instr_body)
+                )
             if not _owns_live_turn():
                 return
             instructions_update = None
@@ -8862,7 +8899,8 @@ def create_runner_app(
                         remember_pending_instructions(conv_id, given_instructions)
             if not _owns_live_turn():
                 return
-            _inject_mcp_schemas(event_body, _mcp_schemas)
+            if not agent_turn:
+                _inject_mcp_schemas(event_body, _mcp_schemas)
             _response_data: _JsonObject = {}
             _terminal_response_type: str | None = None
             _dispatch_tasks: list[_asyncio.Task[object]] = []
@@ -8987,6 +9025,10 @@ def create_runner_app(
                         _turn_handoff_state.pop(conv_id, None)
                     if harness_resp.status_code != 200:
                         if not _owns_live_turn():
+                            return
+                        if agent_turn and harness_resp.status_code == 409:
+                            # A message claimed the turn first, or its agent is gone.
+                            _on_proxy_stream_end(conv_id)
                             return
                         _logger.error(
                             "harness rejected turn delivery for %s with status %d",

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 import secrets
@@ -522,10 +523,19 @@ class _SubprocessEntry:
         self.last_used_at: float = 0.0
 
     @property
+    def _acp(self) -> AcpClient | None:
+        transport = getattr(self.client, "_transport", None)
+        return transport.acp if isinstance(transport, AcpHarnessTransport) else None
+
+    @property
+    def has_agent_turn(self) -> bool:
+        """Whether the agent started a turn that waits to be claimed."""
+        return self._acp is not None and self._acp.unclaimed_turn
+
+    @property
     def has_background_work(self) -> bool:
         """Whether the agent reports work that goes on between turns."""
-        transport = getattr(self.client, "_transport", None)
-        return isinstance(transport, AcpHarnessTransport) and bool(transport.acp.background)
+        return self._acp is not None and bool(self._acp.background)
 
 
 def _permission_identity(harness: str, env: Mapping[str, str]) -> tuple[str | None, bool] | None:
@@ -702,6 +712,24 @@ class HarnessProcessManager:
         # Only fires when the replaced process had an in-flight response; invoked
         # outside the spawn lock so the callback can re-enter get_client without deadlock.
         self._on_harness_respawn: Callable[[str, str, str], Awaitable[None]] | None = None
+        self._on_agent_turn: Callable[[str], None] | None = None
+
+    def set_agent_turn_hook(self, hook: Callable[[str], None] | None) -> None:
+        """Register what to call when an agent starts a turn that nobody prompted.
+
+        :param hook: Takes the conversation id. The turn waits, keeping its events, until
+            ``{"type": "agent_turn"}`` or the next message claims it.
+        """
+        self._on_agent_turn = hook
+
+    def has_agent_turn(self, conversation_id: str) -> bool:
+        """Whether the conversation's agent started a turn that waits to be claimed."""
+        entry = self._entries.get(conversation_id)
+        return entry is not None and entry.has_agent_turn
+
+    def _agent_turn_started(self, conversation_id: str) -> None:
+        if self._on_agent_turn is not None:
+            self._on_agent_turn(conversation_id)
 
     def set_respawn_hook(self, hook: Callable[[str, str, str], Awaitable[None]] | None) -> None:
         """Register the runner-side respawn→resync hook.
@@ -1500,6 +1528,7 @@ class HarnessProcessManager:
                         # the harness accepts this client and rejects any other local peer
                         # on the loopback-TCP channel.
                         auth_token=auth_token,
+                        on_agent_turn=functools.partial(self._agent_turn_started, conversation_id),
                     )
                 ),
                 # httpx insists on a URL to resolve relative paths against.

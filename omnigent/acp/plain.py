@@ -199,7 +199,8 @@ class PlainAgent(PermissionGate):
         async def evaluate(phase: str, data: JsonObject) -> _Verdict:
             try:
                 verdict = await client.evaluate_policy(phase, data, f"poleval_{uuid.uuid4().hex}")
-            except asyncio.CancelledError:  # the turn was interrupted
+            except (Exception, asyncio.CancelledError):  # an interrupt cancels it
+                _logger.warning("no policy verdict; the tool call is refused", exc_info=True)
                 verdict = None
             action = verdict.get("action") if verdict is not None else None
             known = isinstance(action, str) and action in ext.POLICY_ACTIONS

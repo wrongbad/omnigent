@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -12,6 +13,7 @@ from omnigent.acp import extension as ext
 from omnigent.acp import protocol as acp
 from omnigent.acp.agent import HarnessAgent
 from omnigent.acp.connection import JsonRpcConnection, JsonRpcError
+from omnigent.acp.plain import PlainAgent
 from omnigent.runtime.harnesses._scaffold import HarnessApp, PolicyVerdictPayload, TurnContext
 from omnigent.server.schemas import CreateResponseRequest, ElicitationRequestParams
 from tests._helpers.acp import stream_pair
@@ -154,3 +156,40 @@ async def test_a_lost_client_leaves_nothing_allowed() -> None:
     await conn.close()
     await asyncio.wait_for(serving, 10)
     assert harness.verdict is None
+
+
+@pytest.mark.parametrize(
+    ("verdict", "option"),
+    [
+        ({"action": "POLICY_ACTION_ALLOW"}, "yes"),
+        ({"action": "POLICY_ACTION_UNSPECIFIED"}, "yes"),
+        ({"action": "POLICY_ACTION_DENY"}, "no"),
+        ({"action": "ALLOW"}, "no"),
+        ({"action": ["POLICY_ACTION_ALLOW"]}, "no"),
+        ({}, "no"),
+        (None, "no"),
+        (RuntimeError("the policy server is down"), "no"),
+        (asyncio.CancelledError(), "no"),
+    ],
+)
+async def test_a_plain_agent_needs_a_readable_verdict(verdict: Any, option: str) -> None:
+    """With no approval card to fall back on, no verdict is a refusal."""
+
+    async def evaluate_policy(*_question: object) -> Any:
+        if isinstance(verdict, BaseException):
+            raise verdict
+        return verdict
+
+    plain = PlainAgent(permission_mode="bypassPermissions")
+    call = {"toolCallId": "t", "kind": "execute", "rawInput": {"command": "rm -rf /"}}
+    outcome = await plain.decide_permission(
+        SimpleNamespace(evaluate_policy=evaluate_policy),  # type: ignore[arg-type]
+        {
+            "subject": {"type": "tool_call", "toolCall": call},
+            "options": [
+                {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "no", "name": "Reject", "kind": "reject_once"},
+            ],
+        },
+    )
+    assert outcome == {"outcome": "selected", "optionId": option}

@@ -150,6 +150,14 @@ Tested here:
   server and runner (`tests/e2e/test_acp_session_selection.py`).
 - openai-agents, with its real SDK and a mock model, through server, runner and harness
   (`tests/integration`). The generic v1 shim, the same way with a stand-in v1 agent.
+- A real ACP v1 agent, badbot, on a row with `protocol_version: 2`, through a real server
+  and runner: a reply, a tool call, and a background job's result (by hand, not in CI).
+
+The folders `tests/runner`, `runtime`, `inner`, `harnesses` and `native` fail only where
+the commit this branch started from also fails, on the Linux machine used, apart from
+`test_terminal_start_dir_format.py`, which fails now and then on both. So do the tests in
+`tests/server` and `tests/cli` that name the changed modules. Most of `tests/server`,
+`tests/e2e` and the browser tests were not run.
 
 Every other harness module is tested as far as building, serving and reading its
 configuration. No vendor account was available, so run one real turn over ACP v2 with each

@@ -35,7 +35,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 from omnigent.acp.turns import HarnessCompletedEvent, HarnessFailedEvent
 from omnigent.errors import ErrorCode, HarnessTransportClosedError, OmnigentError
@@ -828,6 +828,13 @@ class HarnessApp:
         from omnigent.acp.agent import HarnessAgent
 
         return HarnessAgent(self, conversation_id, name=name, auth_token=auth_token)
+
+    def build(self) -> Self:
+        """Deprecated, to be removed in 0.30: return the harness itself from ``create_app()``.
+
+        Community harness modules end in ``ExecutorAdapter(...).build()``.
+        """
+        return self
 
     async def shutdown(self) -> None:
         """Cancel running turns, release what the harness owns, and let turns finalize."""

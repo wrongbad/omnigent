@@ -91,13 +91,10 @@ Done:
 - All 25 harness modules are served by one bridge, `omnigent/acp/agent.py`. A module's
   `create_app()` returns its `HarnessApp`, unbuilt.
 - The policy gate the v1 client had is shared (`omnigent/acp/permissions.py`).
-
 - An agent that speaks v2 itself runs from an `acp.agents` row with `protocol_version: 2`.
   One that answers with v1 gets the v1 shim, on the same connection.
-
 - A turn that the agent starts itself, as when a background job finishes, runs in the
   runner like any other: it shows as it happens, takes messages and can be stopped.
-
 - The v1 clients share their code. Kimi is an `AcpExecutor`; Goose and Qwen, which differ
   from it in how they judge file access and name tools, share `AcpVendorClient`.
 
@@ -141,6 +138,8 @@ Kept on purpose, or not yet removed:
   `omnigent/runner/app.py` and its tests are written against it. Replacing it means the
   runner calls `AcpClient` and reads `Turn.events()` directly.
 - **`HarnessApp` and `ExecutorAdapter`** hold the turn logic the bridge serves.
+- **`HarnessApp.build()`** returns the harness itself, for community harnesses whose
+  `create_app()` still calls it. Remove it in 0.30.
 
 Tested here: the bridge, the client, the policy boundary, and real harness subprocesses
 over both kinds of socket, with stand-in executors; and a stand-in v2 agent as a child

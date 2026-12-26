@@ -143,6 +143,13 @@ def test_load_harness_app_loads_test_fixture() -> None:
     assert isinstance(app, HarnessApp)
 
 
+def test_load_harness_app_takes_a_built_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A community harness that still ends in ``.build()`` loads unchanged."""
+    adapter = _test_harness.create_app()
+    monkeypatch.setattr(_test_harness, "create_app", lambda: adapter.build())
+    assert _runner._load_harness_app(_test_harness.__name__) is adapter
+
+
 def test_load_harness_app_refuses_another_kind_of_app(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -141,11 +141,17 @@ Kept on purpose, or not yet removed:
 - **`HarnessApp.build()`** returns the harness itself, for community harnesses whose
   `create_app()` still calls it. Remove it in 0.30.
 
-Tested here: the bridge, the client, the policy boundary, and real harness subprocesses
-over both kinds of socket, with stand-in executors; and a stand-in v2 agent as a child
-process behind the relay (`tests/_fixtures/acp_v2_agent.py`), up to and including the
-runner (`tests/runner/test_native_acp_agent.py`). The harness modules are tested as far
-as building, serving and reading their configuration. No vendor CLI or account was
-available, so no harness has run a real turn over ACP v2: check claude-sdk, codex,
-openai-agents, pi, cursor, copilot, antigravity, goose, qwen, kimi, hermes, genie, acp and
-each native harness once before release.
+Tested here:
+
+- The bridge, the client, the policy boundary, and real harness subprocesses over both
+  kinds of socket, with stand-in executors (`tests/acp`, `tests/runtime/harnesses`).
+- A stand-in v2 agent as a child process (`tests/_fixtures/acp_v2_agent.py`): behind the
+  relay, through the runner (`tests/runner/test_native_acp_agent.py`), and with a real
+  server and runner (`tests/e2e/test_acp_session_selection.py`).
+- openai-agents, with its real SDK and a mock model, through server, runner and harness
+  (`tests/integration`). The generic v1 shim, the same way with a stand-in v1 agent.
+
+Every other harness module is tested as far as building, serving and reading its
+configuration. No vendor account was available, so run one real turn over ACP v2 with each
+of them before release: claude-sdk, codex, pi, cursor, copilot, antigravity, goose, qwen,
+kimi, hermes, genie, and every native harness.

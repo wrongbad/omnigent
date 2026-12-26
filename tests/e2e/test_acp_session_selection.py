@@ -77,7 +77,13 @@ def acp_server(
         for name in ("Gemini", "Goose")
     ]
     server_settings: dict = {}
-    runner_settings: dict = {"acp": {"agents": entries}}
+    native = {
+        "name": "Native",
+        "command": shlex.join([sys.executable, str(_REPO / "tests/_fixtures/acp_v2_agent.py")]),
+        "inject_system_prompt": False,
+        "protocol_version": 2,
+    }
+    runner_settings: dict = {"acp": {"agents": [*entries, native]}}
     executor: dict = {"harness": "openai-agents", "model": "gpt-4o"}
     if request.param == "conflicting-server-default":
         provider = {
@@ -230,13 +236,7 @@ def _wait_for_reply(client: httpx.Client, session: str, count: int) -> dict:
     pytest.fail(f"No completed turn: {snapshot}")
 
 
-@pytest.mark.parametrize(
-    "override, expected", [("acp:goose", "Goose"), ("acp", "Gemini"), ("acp:missing", None)]
-)
-def test_acp_choice_is_resolved_on_runner(
-    acp_server: tuple[httpx.Client, str, Path, bool], override: str, expected: str | None
-) -> None:
-    client, runner_id, launches, has_model_policy = acp_server
+def _agent_id(client: httpx.Client) -> str:
     after: str | None = None
     while True:
         listed = client.get("/v1/agents", params={"after": after} if after else {})
@@ -244,14 +244,54 @@ def test_acp_choice_is_resolved_on_runner(
         page = listed.json()
         agent = next((agent for agent in page["data"] if agent["name"] == "selection"), None)
         if agent is not None:
-            break
+            return agent["id"]
         assert page["has_more"] and page["last_id"] != after, page
         after = page["last_id"]
+
+
+@pytest.mark.parametrize("acp_server", ["empty-server"], indirect=True)
+def test_an_acp_v2_agent_reports_without_a_message(
+    acp_server: tuple[httpx.Client, str, Path, bool],
+) -> None:
+    """What the agent says between messages is stored like any answer."""
+    client, runner_id, _launches, _policy = acp_server
+    body = {
+        "agent_id": _agent_id(client),
+        "harness_override": "acp:native",
+        "initial_items": [_message("background")],
+    }
+    response = client.post("/v1/sessions", json=body)
+    assert response.status_code == 201, response.text
+    session = response.json()["id"]
+    try:
+        attached = client.patch(f"/v1/sessions/{session}", json={"runner_id": runner_id})
+        assert attached.status_code == 200, attached.text
+        _wait_for_reply(client, session, 1)
+        sent = client.post(f"/v1/sessions/{session}/events", json=_message("hello"))
+        assert sent.is_success, sent.text
+        said = [
+            block.get("text")
+            for item in _wait_for_reply(client, session, 2)["items"]
+            if item["type"] == "message"
+            for block in item["data"]["content"]
+        ]
+        assert said == ["background", "the build finished", "hello", "hello"]
+    finally:
+        client.delete(f"/v1/sessions/{session}").raise_for_status()
+
+
+@pytest.mark.parametrize(
+    "override, expected", [("acp:goose", "Goose"), ("acp", "Gemini"), ("acp:missing", None)]
+)
+def test_acp_choice_is_resolved_on_runner(
+    acp_server: tuple[httpx.Client, str, Path, bool], override: str, expected: str | None
+) -> None:
+    client, runner_id, launches, has_model_policy = acp_server
     before = launches.read_text() if launches.exists() else ""
     response = client.post(
         "/v1/sessions",
         json={
-            "agent_id": agent["id"],
+            "agent_id": _agent_id(client),
             "harness_override": override,
             "initial_items": [_message("First turn")],
         },

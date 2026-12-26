@@ -83,6 +83,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from tests._helpers.acp import harness_client
 from tests.budgets import budget
 from tests.runner.helpers import NullServerClient
 from tests.runtime.harnesses._test_scaffold_harnesses import _EchoHarness
@@ -100,10 +101,8 @@ _RUNNER_ID = "runner-tunnel-three-layer-test"
 class FakeProcessManager:
     """In-process replacement for :class:`HarnessProcessManager`.
 
-    Returns a per-conversation ``httpx.AsyncClient`` whose transport
-    is an ``ASGITransport`` to a freshly-built :class:`_EchoHarness`
-    FastAPI app with ``app.state.conversation_id`` pinned to that
-    conversation. Mirrors the parts of the production process
+    Returns a per-conversation client of a fresh :class:`_EchoHarness`,
+    served over ACP v2 inside the test process. Mirrors the parts of the production process
     manager that the runner and ``the harness HTTP client`` actually
     call.
 
@@ -114,7 +113,7 @@ class FakeProcessManager:
     handles_tool_dispatch = False
 
     def __init__(self) -> None:
-        self._apps: dict[str, FastAPI] = {}
+        self._connections: dict[str, contextlib.AbstractAsyncContextManager[Any]] = {}
         self._clients: dict[str, httpx.AsyncClient] = {}
         self._in_flight: dict[str, str] = {}
 
@@ -122,10 +121,8 @@ class FakeProcessManager:
         pass
 
     async def shutdown(self) -> None:
-        for client in self._clients.values():
-            await client.aclose()
-        self._apps.clear()
-        self._clients.clear()
+        for conversation_id in list(self._clients):
+            await self.release(conversation_id)
 
     async def get_client(
         self,
@@ -134,14 +131,10 @@ class FakeProcessManager:
         env: dict[str, str] | None = None,
     ) -> httpx.AsyncClient:
         if conversation_id not in self._clients:
-            app = _EchoHarness().build()
-            app.state.conversation_id = conversation_id
-            self._apps[conversation_id] = app
-            self._clients[conversation_id] = httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app),
-                base_url="http://harness",
-                timeout=httpx.Timeout(5.0, read=None),
-            )
+            connection = harness_client(_EchoHarness(), conversation_id)
+            client, _traffic = await connection.__aenter__()
+            self._connections[conversation_id] = connection
+            self._clients[conversation_id] = client
         return self._clients[conversation_id]
 
     def has_session(self, conversation_id: str) -> bool:
@@ -159,10 +152,10 @@ class FakeProcessManager:
         self._in_flight.pop(conversation_id, None)
 
     async def release(self, conversation_id: str) -> None:
-        client = self._clients.pop(conversation_id, None)
-        if client is not None:
-            await client.aclose()
-        self._apps.pop(conversation_id, None)
+        self._clients.pop(conversation_id, None)
+        connection = self._connections.pop(conversation_id, None)
+        if connection is not None:
+            await connection.__aexit__(None, None, None)
         self._in_flight.pop(conversation_id, None)
 
     async def forward_cancel(self, conversation_id: str) -> None:

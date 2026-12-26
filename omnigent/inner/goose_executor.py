@@ -36,32 +36,31 @@ import contextlib
 import json
 import logging
 import os
-import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Any, Protocol, TypeAlias
+from typing import Any, TypeAlias
 
 from omnigent.inner import _proc
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
+from omnigent.inner.acp_vendor_client import (
+    AcpVendorClient,
+    ElicitationHandler,
+    PolicyEvaluator,
+)
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
-    Executor,
     ExecutorConfig,
     ExecutorError,
     ExecutorEvent,
     Message,
     TextChunk,
-    ToolCallComplete,
-    ToolCallRequest,
-    ToolCallStatus,
     ToolSpec,
     TurnComplete,
     describe_exception,
 )
-from omnigent.inner.os_env import OSEnvironment, create_os_environment
-from omnigent.native.native_policy_hook import decode_json_object_arguments
+from omnigent.inner.os_env import OSEnvironment
 
 from .sandbox import (
     HarnessSandboxPreparationError,
@@ -77,19 +76,7 @@ logger = logging.getLogger(__name__)
 _AcpJsonObject: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 
 
-class _PolicyVerdict(Protocol):
-    action: str
-
-
-_PolicyEvaluator: TypeAlias = Callable[[str, _AcpJsonObject], Awaitable[_PolicyVerdict]]
-_ElicitationHandler: TypeAlias = Callable[[str, _AcpJsonObject], Awaitable[bool]]
 _ToolExecutor: TypeAlias = Callable[[str, _AcpJsonObject], Awaitable[_AcpJsonObject]]
-
-# ACP error code Goose maps to a filesystem "not found" (ENOENT) when a
-# delegated ``fs/read_text_file`` fails — the shared ACP client lib special-
-# cases exactly this code to raise an ENOENT the model understands. Any other
-# code surfaces raw.
-_ACP_RESOURCE_NOT_FOUND_CODE = -32002
 
 # The goose config entries a private GOOSE_PATH_ROOT is seeded with: provider config,
 # file-stored secrets, the custom providers ACP loads, tool permissions and hints.
@@ -117,37 +104,6 @@ def _goose_source_config_dir() -> Path:
     return goose_config_path().parent
 
 
-class _AcpRequestError(Exception):
-    """A handler failure to return as a JSON-RPC error on a server request.
-
-    Carries the JSON-RPC ``code`` / ``message`` so the dispatch in
-    :meth:`GooseExecutor._respond_to_agent_request` can build the error reply
-    without each handler assembling the wire envelope itself.
-    """
-
-    def __init__(self, code: int, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-
-
-def _looks_like_missing_file(message: str) -> bool:
-    """Heuristic: does an os_env error message indicate a missing path?
-
-    The os_env helper returns failures as ``{"error": "<str>"}`` rather than
-    typed exceptions, so the message text is the only signal that a read missed
-    because the file is absent (vs. a permission / decode failure). Used to map
-    onto the ENOENT code so the model sees "file not found".
-    """
-    lowered = message.lower()
-    return (
-        "no such file" in lowered
-        or "errno 2" in lowered
-        or "not found" in lowered
-        or "does not exist" in lowered
-    )
-
-
 # ACP protocol constants (JSON-RPC 2.0 method names).
 _AGENT_METHOD_INITIALIZE = "initialize"
 _AGENT_METHOD_SESSION_NEW = "session/new"
@@ -156,9 +112,6 @@ _AGENT_METHOD_SESSION_CANCEL = "session/cancel"
 
 # Notifications sent *from* the agent to the client.
 _CLIENT_NOTIFICATION_SESSION_UPDATE = "session/update"
-
-# Server-initiated request methods (agent → client).
-_AGENT_REQUEST_REQUEST_PERMISSION = "session/request_permission"
 
 # session/update.update.sessionUpdate values we map.
 _UPDATE_AGENT_MESSAGE_CHUNK = "agent_message_chunk"
@@ -179,54 +132,14 @@ _PROTOCOL_VERSION = 1
 _DEFAULT_BUILTINS = ("developer",)
 
 
-def _inline_text_file_data(file_data: object) -> str:
-    """Decode a text ``input_file`` ``file_data`` data URI into inline text.
-
-    Mirrors the qwen/codex executors: ``input_file`` blocks may carry a
-    ``data:<mime>;base64,<payload>`` URI. Text files are decoded so the model
-    sees their content; binary files (PDF, images) can't be inlined and return
-    ``""``. A bare, non-data-URI string is treated as already-inline text.
-    """
-    if not isinstance(file_data, str) or not file_data:
-        return ""
-    if not file_data.startswith("data:"):
-        return file_data
-    try:
-        import base64
-
-        meta, b64 = file_data.split(",", 1)
-        mime = meta.split(";")[0].replace("data:", "")
-        if not mime.startswith("text/"):
-            return ""
-        return base64.b64decode(b64).decode("utf-8", errors="replace")
-    except Exception:  # noqa: BLE001 — best-effort; never break a turn on a bad URI
-        return ""
-
-
-def _parse_image_data_uri(data_uri: object) -> tuple[str, str] | None:
-    """Split an ``image/*`` ``data:`` URI into ``(mime_type, base64_payload)``.
-
-    Returns ``None`` for anything that isn't an inline ``image/*`` data URI
-    (external URLs are never fetched — SSRF).
-    """
-    if not isinstance(data_uri, str) or not data_uri.startswith("data:"):
-        return None
-    try:
-        meta, payload = data_uri.split(",", 1)
-    except ValueError:
-        return None
-    mime = meta.split(";")[0].replace("data:", "")
-    if not mime.startswith("image/") or not payload:
-        return None
-    return mime, payload
-
-
-class GooseExecutor(Executor):
+class GooseExecutor(AcpVendorClient):
     """Executor that drives Block's Goose via its ACP (``goose acp``) mode.
 
     Spawns a ``goose acp`` subprocess and manages a session through the ACP
     JSON-RPC 2.0 protocol over newline-delimited stdin/stdout.
     """
+
+    _label = "goose"
 
     def __init__(
         self,
@@ -280,6 +193,7 @@ class GooseExecutor(Executor):
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
 
+        self._write_lock = asyncio.Lock()
         self._rpc_id: int = 0
         self._pending: dict[int, asyncio.Future[_AcpJsonObject]] = {}
 
@@ -297,8 +211,8 @@ class GooseExecutor(Executor):
         # policy + human-consent elicitation rather than blind auto-approve.
         # ``None`` means "no bridge wired" (standalone use / unit tests), in
         # which case permission falls back to allow. See :meth:`_decide_permission`.
-        self._policy_evaluator: _PolicyEvaluator | None = None
-        self._elicitation_handler: _ElicitationHandler | None = None
+        self._policy_evaluator: PolicyEvaluator | None = None
+        self._elicitation_handler: ElicitationHandler | None = None
         # Adapter-injected tool bridge + the Omnigent-tool MCP relay it backs.
         # Exposes Omnigent builtin tools to goose via session/new.mcpServers
         # (the shared serve-mcp relay); goose keeps its own developer tools.
@@ -461,99 +375,6 @@ class GooseExecutor(Executor):
             sandbox = with_spawn_env_allowlist(sandbox, spawn_env_names)
             return create_exec_launcher(self._goose_path, sandbox, cwd=str(cwd))
 
-    async def _read_stderr(self) -> None:
-        """Continuously drain goose stderr, logging each line at debug.
-
-        Prevents a chatty CLI from filling the OS pipe buffer (~64 KiB) and
-        stalling the turn.
-        """
-        assert self._proc and self._proc.stderr
-        try:
-            while True:
-                raw_line = await self._proc.stderr.readline()
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", errors="replace").rstrip()
-                if line:
-                    logger.debug("goose stderr: %s", line)
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("goose stderr reader stopped: %s", exc)
-
-    async def _read_stdout(self) -> None:
-        """Continuously read NDJSON lines from goose stdout.
-
-        Responses (``id`` + no ``method``) resolve the matching ``_pending``
-        future; notifications and server-initiated requests go on ``_queue`` for
-        ``run_turn`` to consume.
-        """
-        assert self._proc and self._proc.stdout
-        try:
-            while True:
-                raw_line = await self._proc.stdout.readline()
-                if not raw_line:
-                    # EOF — the goose subprocess exited. Wake in-flight futures so
-                    # run_turn fails fast instead of blocking until idle timeout.
-                    for fut in self._pending.values():
-                        if not fut.done():
-                            fut.set_exception(EOFError("goose subprocess closed stdout"))
-                    break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                try:
-                    msg: _AcpJsonObject = json.loads(line)
-                except json.JSONDecodeError:
-                    logger.debug("goose: non-JSON stdout line: %r", line[:200])
-                    continue
-
-                msg_id = msg.get("id")
-                # Match a response by "id + no method": goose's own requests
-                # (session/request_permission) also carry an id, so the method
-                # check prevents a colliding request from mis-resolving our future.
-                if msg_id is not None and "method" not in msg and msg_id in self._pending:
-                    fut = self._pending.pop(msg_id)
-                    if not fut.done():
-                        fut.set_result(msg)
-                else:
-                    await self._queue.put(msg)
-        except (asyncio.CancelledError, EOFError):
-            pass
-        except Exception as exc:
-            logger.exception("goose stdout reader error: %s", exc)
-            for fut in self._pending.values():
-                if not fut.done():
-                    fut.set_exception(exc)
-            await self._queue.put({"type": "error", "message": describe_exception(exc)})
-
-    async def _send(self, msg: _AcpJsonObject) -> None:
-        """Write one newline-terminated JSON message to goose stdin."""
-        assert self._proc and self._proc.stdin
-        encoded = (json.dumps(msg) + "\n").encode("utf-8")
-        self._proc.stdin.write(encoded)
-        await self._proc.stdin.drain()
-
-    async def _rpc(
-        self,
-        method: str,
-        params: _AcpJsonObject,
-        timeout: float = _INIT_TIMEOUT_SECONDS,
-    ) -> _AcpJsonObject:
-        """Send a JSON-RPC 2.0 request and await its response."""
-        self._rpc_id += 1
-        req_id = self._rpc_id
-        loop = asyncio.get_event_loop()
-        fut: asyncio.Future[_AcpJsonObject] = loop.create_future()
-        self._pending[req_id] = fut
-
-        await self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
-        try:
-            return await asyncio.wait_for(fut, timeout=timeout)
-        except TimeoutError:
-            self._pending.pop(req_id, None)
-            raise
-
     # ------------------------------------------------------------------
     # ACP handshake
     # ------------------------------------------------------------------
@@ -628,228 +449,9 @@ class GooseExecutor(Executor):
     # Server-initiated requests (agent → client)
     # ------------------------------------------------------------------
 
-    async def _respond_to_agent_request(self, request: _AcpJsonObject) -> None:
-        """Answer a server-initiated ACP request from goose.
-
-        - ``session/request_permission`` — decide via Omnigent's TOOL_CALL policy
-          + human-consent elicitation (:meth:`_decide_permission`), then select
-          the matching allow/reject option. NOT a blind approve.
-        - ``fs/read_text_file`` / ``fs/write_text_file`` — when fs delegation is
-          advertised (an os_env is configured; see :attr:`_fs_delegation`), Goose
-          routes its file I/O here, executed through the Omnigent OSEnvironment so
-          the spec's sandbox read/write roots are enforced. Off → never arrive.
-        - anything else — reply with JSON-RPC ``method not found`` so goose fails
-          loudly rather than acting on empty data.
-        """
-        req_id = request.get("id")
-        method = request.get("method", "")
-        params = request.get("params", {}) or {}
-        logger.debug("goose agent request: method=%s id=%s", method, req_id)
-
-        result: _AcpJsonObject | None = None
-        error: _AcpJsonObject | None = None
-        try:
-            if method == _AGENT_REQUEST_REQUEST_PERMISSION:
-                allow = await self._decide_permission(params)
-                result = {"outcome": self._permission_outcome(params, allow=allow)}
-            elif method == "fs/read_text_file" and self._fs_delegation:
-                result = await self._handle_fs_read(params)
-            elif method == "fs/write_text_file" and self._fs_delegation:
-                result = await self._handle_fs_write(params)
-            else:
-                error = {
-                    "code": -32601,
-                    "message": f"omnigent: unsupported ACP request method {method!r}",
-                }
-        except _AcpRequestError as exc:
-            error = {"code": exc.code, "message": exc.message}
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("goose agent request %s failed: %s", method, exc)
-            error = {"code": -32603, "message": f"{method} failed: {exc}"}
-
-        reply: _AcpJsonObject = {"jsonrpc": "2.0", "id": req_id}
-        if error is not None:
-            reply["error"] = error
-        else:
-            reply["result"] = result
-        await self._send(reply)
-
     # ------------------------------------------------------------------
     # Filesystem delegation (goose → client, when fs capability advertised)
     # ------------------------------------------------------------------
-
-    async def _ensure_os_environment(self) -> OSEnvironment:
-        """Lazily create the OSEnvironment backing fs delegation.
-
-        :returns: The live OSEnvironment for this executor's os_env spec.
-        :raises _AcpRequestError: When no usable os_env can be created.
-        """
-        if self._os_environment is None:
-            env = create_os_environment(self._os_env)
-            if env is None:
-                raise _AcpRequestError(-32603, "omnigent: no os_env for fs delegation")
-            self._os_environment = env
-        return self._os_environment
-
-    async def _fs_call_policy_denies(self, tool_name: str, args: _AcpJsonObject) -> bool:
-        """Call-phase gate for a delegated fs side effect, evaluated before it runs."""
-        policy_eval = getattr(self, "_policy_evaluator", None)
-        if policy_eval is None:
-            return False
-        try:
-            # A write carries the session cwd, so worktree_guard can place absolute paths.
-            data: dict[str, object] = {"name": tool_name, "arguments": args}
-            if tool_name == "write_text_file":
-                data["cwd"] = self._cwd
-            verdict = await policy_eval("PHASE_TOOL_CALL", data)
-        except Exception as exc:  # noqa: BLE001 — call phase fails closed for side effects
-            logger.warning("goose TOOL_CALL policy eval failed for %s: %s", tool_name, exc)
-            return True
-        return getattr(verdict, "action", None) in ("POLICY_ACTION_DENY", "POLICY_ACTION_ASK")
-
-    async def _fs_result_policy_denies(self, tool_name: str, result: Any) -> bool:
-        """Result-phase check on delegated fs results before they reach the model."""
-        policy_eval = getattr(self, "_policy_evaluator", None)
-        if policy_eval is None:
-            return False
-        try:
-            verdict = await policy_eval("PHASE_TOOL_RESULT", {"result": result})
-        except Exception as exc:  # noqa: BLE001 — result phase fails open
-            logger.warning("goose TOOL_RESULT policy eval failed for %s: %s", tool_name, exc)
-            return False
-        return getattr(verdict, "action", None) == "POLICY_ACTION_DENY"
-
-    def _record_fs_op(
-        self,
-        tool_name: str,
-        args: _AcpJsonObject,
-        *,
-        status: ToolCallStatus,
-        result: Any = None,
-        error: str | None = None,
-    ) -> None:
-        """Buffer a paired ToolCallRequest + ToolCallComplete for a delegated fs op."""
-        call_id = f"fsacp_{secrets.token_hex(8)}"
-        self._fs_events.append(
-            ToolCallRequest(name=tool_name, args=args, metadata={"call_id": call_id})
-        )
-        self._fs_events.append(
-            ToolCallComplete(
-                name=tool_name,
-                status=status,
-                result=result,
-                error=error,
-                metadata={"call_id": call_id},
-            )
-        )
-
-    async def _handle_fs_read(self, params: _AcpJsonObject) -> _AcpJsonObject:
-        """Serve an ACP ``fs/read_text_file`` by reading through the OSEnvironment.
-
-        ACP params: ``{path, line?, limit?}`` where ``line`` is a 1-based start
-        line and ``limit`` a max line count (both optional → whole file). Maps
-        onto :meth:`OSEnvironment.read`'s ``offset`` / ``limit``. The op is
-        recorded onto the turn stream. Call-phase policy gates the read by path
-        before it runs, and the returned content runs through result-phase policy
-        before it reaches goose.
-        """
-        path = params.get("path")
-        if not isinstance(path, str) or not path:
-            raise _AcpRequestError(-32602, "fs/read_text_file requires a string 'path'")
-        line = params.get("line")
-        limit = params.get("limit")
-        offset = line if isinstance(line, int) and line >= 1 else 1
-        read_limit = limit if isinstance(limit, int) and limit >= 1 else None
-        args: _AcpJsonObject = {"path": path}
-        if line is not None:
-            args["line"] = line
-        if limit is not None:
-            args["limit"] = limit
-
-        if await self._fs_call_policy_denies("read_text_file", args):
-            self._record_fs_op(
-                "read_text_file", args, status=ToolCallStatus.BLOCKED, error="blocked by policy"
-            )
-            raise _AcpRequestError(-32603, f"{path}: blocked by policy")
-
-        try:
-            env = await self._ensure_os_environment()
-            read_result = await env.read(path, offset=offset, limit=read_limit)
-            if "error" in read_result:
-                message = str(read_result["error"])
-                code = (
-                    _ACP_RESOURCE_NOT_FOUND_CODE if _looks_like_missing_file(message) else -32603
-                )
-                raise _AcpRequestError(code, message)
-            if read_result.get("encoding") != "utf-8":
-                raise _AcpRequestError(-32603, f"{path}: not a UTF-8 text file")
-        except _AcpRequestError as exc:
-            self._record_fs_op(
-                "read_text_file", args, status=ToolCallStatus.ERROR, error=exc.message
-            )
-            raise
-
-        content = read_result.get("content", "")
-        if await self._fs_result_policy_denies("read_text_file", content):
-            self._record_fs_op(
-                "read_text_file",
-                args,
-                status=ToolCallStatus.BLOCKED,
-                error="blocked by content policy",
-            )
-            raise _AcpRequestError(-32603, f"{path}: blocked by content policy")
-        self._record_fs_op(
-            "read_text_file", args, status=ToolCallStatus.SUCCESS, result={"content": content}
-        )
-        return {"content": content}
-
-    async def _handle_fs_write(self, params: _AcpJsonObject) -> _AcpJsonObject:
-        """Serve an ACP ``fs/write_text_file`` by writing through the OSEnvironment.
-
-        ACP params: ``{path, content}``. The write goes through the helper, so
-        the spec's sandbox write roots are enforced at the Python layer. The op
-        is recorded onto the turn stream, and call-phase policy gates the write
-        before it runs. Result-phase policy evaluates the write result after the
-        side effect; a denial refuses the response without undoing the write.
-        """
-        path = params.get("path")
-        content = params.get("content")
-        if not isinstance(path, str) or not path:
-            raise _AcpRequestError(-32602, "fs/write_text_file requires a string 'path'")
-        if not isinstance(content, str):
-            raise _AcpRequestError(-32602, "fs/write_text_file requires string 'content'")
-        args: _AcpJsonObject = {"path": path, "content": content}
-
-        if await self._fs_call_policy_denies("write_text_file", args):
-            self._record_fs_op(
-                "write_text_file",
-                args,
-                status=ToolCallStatus.BLOCKED,
-                error="blocked by policy",
-            )
-            raise _AcpRequestError(-32603, f"{path}: blocked by policy")
-        try:
-            env = await self._ensure_os_environment()
-            write_result = await env.write(path, content)
-            if "error" in write_result:
-                raise _AcpRequestError(-32603, str(write_result["error"]))
-        except _AcpRequestError as exc:
-            self._record_fs_op(
-                "write_text_file", args, status=ToolCallStatus.ERROR, error=exc.message
-            )
-            raise
-        if await self._fs_result_policy_denies("write_text_file", write_result):
-            self._record_fs_op(
-                "write_text_file",
-                args,
-                status=ToolCallStatus.BLOCKED,
-                error="blocked by result policy",
-            )
-            raise _AcpRequestError(-32603, f"{path}: blocked by result policy")
-        self._record_fs_op(
-            "write_text_file", args, status=ToolCallStatus.SUCCESS, result=write_result
-        )
-        return {}
 
     @staticmethod
     def _extract_tool_call(params: _AcpJsonObject) -> tuple[str, _AcpJsonObject]:
@@ -870,197 +472,9 @@ class GooseExecutor(Executor):
             args = {}
         return str(name), args
 
-    async def _decide_permission(self, params: _AcpJsonObject) -> bool:
-        """Decide allow/deny for a permission request — policy then elicitation.
-
-        Mirrors :meth:`QwenExecutor._decide_permission`:
-
-        1. **TOOL_CALL policy** (:attr:`_policy_evaluator`): a hard
-           ``POLICY_ACTION_DENY`` denies; ``POLICY_ACTION_ASK`` defers to
-           elicitation (and **fails closed** when no handler is wired);
-           ``ALLOW`` / unspecified falls through.
-        2. **Human-consent elicitation** (:attr:`_elicitation_handler`): routes
-           to the user via ``ctx.elicit`` (a web approval card) and returns their
-           accept/deny.
-
-        When neither bridge is wired (standalone / unit tests), falls back to
-        allow so direct use of the executor isn't blocked. In normal runner
-        operation the adapter installs both, so destructive actions are gated.
-        """
-        tool_name, tool_input = self._extract_tool_call(params)
-        handler = getattr(self, "_elicitation_handler", None)
-        policy_eval = getattr(self, "_policy_evaluator", None)
-
-        if policy_eval is not None:
-            action: str | None
-            try:
-                verdict = await policy_eval(
-                    "PHASE_TOOL_CALL",
-                    {"name": tool_name, "arguments": decode_json_object_arguments(tool_input)},
-                )
-                action = getattr(verdict, "action", None)
-            except Exception as exc:  # noqa: BLE001 — fail open to elicitation
-                logger.warning("goose TOOL_CALL policy eval failed for %s: %s", tool_name, exc)
-                action = None
-            if action == "POLICY_ACTION_DENY":
-                logger.info("goose permission denied by policy: tool=%s", tool_name)
-                return False
-            if action == "POLICY_ACTION_ASK":
-                if handler is None:
-                    logger.warning(
-                        "goose TOOL_CALL policy ASK with no elicitation handler; denying tool=%s",
-                        tool_name,
-                    )
-                    return False
-                allowed = bool(await handler(tool_name, tool_input))
-                logger.info(
-                    "goose permission %s by user (policy ASK): tool=%s",
-                    "allowed" if allowed else "denied",
-                    tool_name,
-                )
-                return allowed
-            # ALLOW / UNSPECIFIED / unknown → fall through to elicitation.
-
-        if handler is not None:
-            allowed = bool(await handler(tool_name, tool_input))
-            logger.info(
-                "goose permission %s by user: tool=%s",
-                "allowed" if allowed else "denied",
-                tool_name,
-            )
-            return allowed
-
-        logger.debug("goose permission allowed (no policy/elicitation wired): tool=%s", tool_name)
-        return True
-
-    @staticmethod
-    def _permission_outcome(params: _AcpJsonObject, *, allow: bool) -> _AcpJsonObject:
-        """Map an allow/deny decision to an ACP permission ``outcome``.
-
-        On allow, prefer a once-scoped grant (``allow_once``) over
-        ``allow_always`` so we never persist a blanket "always allow". On deny,
-        pick a ``reject_*`` option, or ``cancelled`` when none is offered. Goose's
-        options carry both ``optionId`` and ``kind`` set to e.g. ``allow_once``.
-        """
-        options = [o for o in (params.get("options") or []) if isinstance(o, dict)]
-
-        def _pick(*kinds: str) -> _AcpJsonObject | None:
-            for kind in kinds:
-                for opt in options:
-                    if opt.get("kind") == kind:
-                        return opt
-            return None
-
-        if allow:
-            chosen = _pick("allow_once", "allow_always") or next(
-                (o for o in options if "allow" in str(o.get("kind", ""))), None
-            )
-            if chosen is None:
-                return {"outcome": "cancelled"}
-        else:
-            chosen = _pick("reject_once", "reject_always") or next(
-                (o for o in options if "reject" in str(o.get("kind", ""))), None
-            )
-            if chosen is None:
-                return {"outcome": "cancelled"}
-        return {"outcome": "selected", "optionId": chosen.get("optionId")}
-
     # ------------------------------------------------------------------
     # Prompt building
     # ------------------------------------------------------------------
-
-    @staticmethod
-    def _image_blocks_from_content(content: object) -> list[_AcpJsonObject]:
-        """Build ACP ``image`` prompt blocks from a message's ``input_image`` blocks."""
-        out: list[_AcpJsonObject] = []
-        if not isinstance(content, list):
-            return out
-        for block in content:
-            if not isinstance(block, dict) or block.get("type") != "input_image":
-                continue
-            parsed = _parse_image_data_uri(block.get("image_url") or block.get("file_data"))
-            if parsed:
-                mime, data = parsed
-                out.append({"type": "image", "mimeType": mime, "data": data})
-        return out
-
-    @staticmethod
-    def _text_from_blocks(
-        blocks: list[object],
-        *,
-        emit_image_marker: bool = False,
-    ) -> str:
-        """Extract prompt text from a Responses-API content-block list.
-
-        ACP's ``session/prompt`` text part is plain text, so each block is folded:
-        ``input_text``/``output_text``/``text`` verbatim; ``input_file`` inlined
-        (fenced) when the runner resolved it to a text data URI, else a marker;
-        ``input_image`` as a marker only when *emit_image_marker* is set (the
-        image otherwise goes as a real ACP image block).
-        """
-        parts: list[str] = []
-        for block in blocks:
-            if not isinstance(block, dict):
-                continue
-            btype = block.get("type")
-            if btype in ("input_text", "output_text", "text"):
-                text = block.get("text")
-                if isinstance(text, str) and text:
-                    parts.append(text)
-            elif btype == "input_file":
-                name = block.get("filename") or block.get("file_id") or "file"
-                inlined = _inline_text_file_data(block.get("file_data"))
-                if inlined:
-                    parts.append(
-                        f"--- attached file: {name} ---\n{inlined}\n--- end of {name} ---"
-                    )
-                else:
-                    parts.append(f"[attached file: {name}]")
-            elif btype == "input_image" and emit_image_marker:
-                name = block.get("filename") or block.get("file_id")
-                parts.append(f"[attached image: {name}]" if name else "[attached image]")
-        return "\n".join(parts)
-
-    @classmethod
-    def _history_prefix(cls, prior: Sequence[object]) -> str:
-        """Serialize prior conversation turns into a text prefix.
-
-        On a *fresh* ACP session (the first turn of a newly spawned/respawned
-        ``goose acp`` process, or after a session reset) Goose holds none of the
-        earlier conversation — its context lived in the dead subprocess. Since
-        :meth:`run_turn` normally sends only the latest user turn (relying on
-        the persistent session to retain history), we'd lose everything before
-        the switch. Replaying the transcript as a labeled ``role: content``
-        block restores that context, mirroring
-        ``ClaudeSDKExecutor._build_prompt``. A ``/model`` switch respawns the
-        subprocess (see HarnessProcessManager), so this is what keeps a
-        mid-conversation model change from dropping the thread.
-
-        :param prior: The conversation turns *before* the latest user message
-            (each an inner ``Message`` dict).
-        :returns: A ``"Conversation so far: …"`` text block, or ``""`` when
-            there is nothing to replay.
-        """
-        lines = ["Conversation so far:"]
-        for msg in prior:
-            if not isinstance(msg, dict):
-                continue
-            role = str(msg.get("role", "user")).replace("_", " ")
-            raw = msg.get("content")
-            if raw is None:
-                content = ""
-            elif isinstance(raw, str):
-                content = raw
-            elif isinstance(raw, list):
-                content = cls._text_from_blocks(raw, emit_image_marker=True)
-            else:
-                content = json.dumps(raw, ensure_ascii=True)
-            lines.append(f"{role}: {content}")
-        lines.append("")
-        lines.append(
-            "Respond to the latest user message, using the conversation above as context."
-        )
-        return "\n".join(lines)
 
     # ------------------------------------------------------------------
     # Executor interface
@@ -1152,10 +566,6 @@ class GooseExecutor(Executor):
             self._reset_process_state()
             return False
         self._reset_process_state()
-        return True
-
-    def preserves_empty_initiating_message(self) -> bool:
-        """Keep the initiating item identity even when its ACP prompt is empty."""
         return True
 
     async def run_turn(
@@ -1341,9 +751,6 @@ class GooseExecutor(Executor):
             # Inbound message = progress; reset the idle deadline (after the
             # approval block so a slow approval doesn't time out).
             deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
-
-    async def close_session(self, session_key: str) -> None:
-        """Close a named session (no-op; the ACP session is per-process)."""
 
     async def close(self) -> None:
         """Terminate the goose subprocess and clean up."""

@@ -30,15 +30,19 @@ import os
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Any, Protocol, TypeAlias
+from typing import Any, TypeAlias
 
 from omnigent.inner import _proc
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
+from omnigent.inner.acp_vendor_client import (
+    AcpVendorClient,
+    ElicitationHandler,
+    PolicyEvaluator,
+)
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
-    Executor,
     ExecutorConfig,
     ExecutorError,
     ExecutorEvent,
@@ -52,9 +56,8 @@ from omnigent.inner.executor import (
     TurnComplete,
     describe_exception,
 )
-from omnigent.inner.os_env import OSEnvironment, create_os_environment
+from omnigent.inner.os_env import OSEnvironment
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
-from omnigent.native.native_policy_hook import decode_json_object_arguments
 
 from .sandbox import (
     HarnessSandboxPreparationError,
@@ -70,19 +73,7 @@ logger = logging.getLogger(__name__)
 _AcpJsonObject: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 
 
-class _PolicyVerdict(Protocol):
-    action: str
-
-
-_PolicyEvaluator: TypeAlias = Callable[[str, _AcpJsonObject], Awaitable[_PolicyVerdict]]
-_ElicitationHandler: TypeAlias = Callable[[str, _AcpJsonObject], Awaitable[bool]]
 _ToolExecutor: TypeAlias = Callable[[str, _AcpJsonObject], Awaitable[_AcpJsonObject]]
-
-# ACP error code qwen maps to a filesystem "not found" (ENOENT) when a
-# delegated ``fs/read_text_file`` fails — qwen's AcpFileSystemService special-
-# cases exactly this code (cli.js: ``RESOURCE_NOT_FOUND_CODE = -32002``) to
-# raise an ENOENT the model understands. Any other error code surfaces raw.
-_ACP_RESOURCE_NOT_FOUND_CODE = -32002
 
 # The ~/.qwen entries a private QWEN_HOME is seeded with: provider settings, API-key
 # auth and a saved Qwen OAuth login.
@@ -140,38 +131,6 @@ _QWEN_REQUIRED_STATE = (
 )
 
 
-class _AcpRequestError(Exception):
-    """A handler failure to return as a JSON-RPC error on a server request.
-
-    Carries the JSON-RPC ``code`` / ``message`` so the dispatch in
-    :meth:`QwenExecutor._respond_to_agent_request` can build the error reply
-    without each handler assembling the wire envelope itself.
-    """
-
-    def __init__(self, code: int, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-
-
-def _looks_like_missing_file(message: str) -> bool:
-    """Heuristic: does an os_env error message indicate a missing path?
-
-    The os_env helper returns failures as ``{"error": "<str>"}`` rather than
-    typed exceptions, so the only signal that a read missed because the file is
-    absent (vs. a permission / decode failure) is the message text. Used to map
-    onto qwen's ENOENT code so the model sees "file not found" rather than a
-    generic internal error.
-    """
-    lowered = message.lower()
-    return (
-        "no such file" in lowered
-        or "errno 2" in lowered
-        or "not found" in lowered
-        or "does not exist" in lowered
-    )
-
-
 # ACP protocol constants (JSON-RPC 2.0 method names)
 _AGENT_METHOD_INITIALIZE = "initialize"
 _AGENT_METHOD_SESSION_NEW = "session/new"
@@ -201,64 +160,14 @@ _INIT_TIMEOUT_SECONDS = 30.0
 _PROTOCOL_VERSION = 1
 
 
-def _inline_text_file_data(file_data: object) -> str:
-    """Decode a text ``input_file`` ``file_data`` data URI into inline text.
-
-    Mirrors the codex executor: ``input_file`` blocks may carry a
-    ``data:<mime>;base64,<payload>`` URI. Text files are decoded so the model
-    sees their content; binary files (PDF, images) can't be inlined as text and
-    return ``""`` (the caller falls back to an attachment marker). A bare,
-    non-data-URI string is treated as already-inline text.
-
-    :param file_data: The block's ``file_data`` value (or ``None``).
-    :returns: Decoded text, or ``""`` when absent/binary/undecodable.
-    """
-    if not isinstance(file_data, str) or not file_data:
-        return ""
-    if not file_data.startswith("data:"):
-        return file_data
-    try:
-        import base64
-
-        meta, b64 = file_data.split(",", 1)
-        mime = meta.split(";")[0].replace("data:", "")
-        if not mime.startswith("text/"):
-            return ""  # binary payloads can't be inlined as prompt text
-        return base64.b64decode(b64).decode("utf-8", errors="replace")
-    except Exception:  # noqa: BLE001 — best-effort; never break a turn on a bad URI
-        return ""
-
-
-def _parse_image_data_uri(data_uri: object) -> tuple[str, str] | None:
-    """Split an ``image/*`` ``data:`` URI into ``(mime_type, base64_payload)``.
-
-    ACP's ``image`` content block carries the raw base64 payload plus its media
-    type separately (``{"type": "image", "mimeType": ..., "data": ...}``), so we
-    peel those out of the ``data:image/png;base64,<payload>`` URI the runner
-    resolves a ``file_id`` into. Returns ``None`` for anything that isn't an
-    inline ``image/*`` data URI (external URLs are never fetched — SSRF).
-
-    :param data_uri: A block's ``image_url`` / ``file_data`` value (or ``None``).
-    :returns: ``(mime_type, base64_payload)`` for an image data URI, else ``None``.
-    """
-    if not isinstance(data_uri, str) or not data_uri.startswith("data:"):
-        return None
-    try:
-        meta, payload = data_uri.split(",", 1)
-    except ValueError:
-        return None
-    mime = meta.split(";")[0].replace("data:", "")
-    if not mime.startswith("image/") or not payload:
-        return None
-    return mime, payload
-
-
-class QwenExecutor(Executor):
+class QwenExecutor(AcpVendorClient):
     """Executor that drives Qwen Code via its ACP (``--acp``) mode.
 
     Spawns a ``qwen --acp`` subprocess and manages sessions through the
     ACP JSON-RPC 2.0 protocol over newline-delimited stdin/stdout.
     """
+
+    _label = "qwen"
 
     def __init__(
         self,
@@ -372,8 +281,8 @@ class QwenExecutor(Executor):
         # them and the intent is explicit. ``None`` means "no bridge wired"
         # (standalone use / unit tests), in which case permission falls back
         # to allow. See _decide_permission.
-        self._policy_evaluator: _PolicyEvaluator | None = None
-        self._elicitation_handler: _ElicitationHandler | None = None
+        self._policy_evaluator: PolicyEvaluator | None = None
+        self._elicitation_handler: ElicitationHandler | None = None
         # Adapter-injected tool bridge + the Omnigent-tool MCP relay it backs.
         # Exposes Omnigent builtin tools to qwen via session/new.mcpServers (the
         # shared serve-mcp relay); qwen keeps its own built-in tool registry.
@@ -568,136 +477,6 @@ class QwenExecutor(Executor):
             env["OPENAI_MODEL"] = self._model
         return env
 
-    async def _read_stderr(self) -> None:
-        """Continuously drain qwen stderr, logging each line at debug.
-
-        With ``stderr=PIPE`` and no reader, a chatty ``qwen`` process can
-        fill the OS pipe buffer (~64 KiB), block on its next stderr write,
-        and stall the whole turn until the prompt timeout fires. Draining
-        keeps the pipe clear; the lines are logged so diagnostics aren't lost.
-        """
-        assert self._proc and self._proc.stderr
-        try:
-            while True:
-                raw_line = await self._proc.stderr.readline()
-                if not raw_line:
-                    break  # EOF — process exited
-                line = raw_line.decode("utf-8", errors="replace").rstrip()
-                if line:
-                    logger.debug("qwen stderr: %s", line)
-        except asyncio.CancelledError:
-            # Expected on shutdown (close() cancels this task); exit quietly.
-            pass
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("qwen stderr reader stopped: %s", exc)
-
-    async def _read_stdout(self) -> None:
-        """Continuously read NDJSON lines from qwen stdout.
-
-        Decoded messages are dispatched:
-        - Responses (have ``"id"`` key + ``"result"``/``"error"``) are
-          resolved into the matching ``_pending`` future.
-        - Notifications (have ``"method"`` key, no ``"id"``) are put on
-          ``_queue`` for ``run_turn`` to consume.
-
-        Uses ``readline()`` directly instead of ``async for line in
-        stdout`` to benefit from the raised StreamReader limit set at
-        process creation time (the iteration protocol falls back to the
-        chunk limit rather than the configured per-line limit in some
-        Python versions).
-        """
-        assert self._proc and self._proc.stdout
-        try:
-            while True:
-                raw_line = await self._proc.stdout.readline()
-                if not raw_line:
-                    # EOF — the qwen subprocess exited (a crash mid-turn
-                    # surfaces here, not in the except branch). Wake any
-                    # in-flight futures so run_turn fails fast instead of
-                    # blocking until the idle timeout.
-                    for fut in self._pending.values():
-                        if not fut.done():
-                            fut.set_exception(EOFError("qwen subprocess closed stdout"))
-                    break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                try:
-                    msg: _AcpJsonObject = json.loads(line)
-                except json.JSONDecodeError:
-                    logger.debug("qwen: non-JSON stdout line: %r", line[:200])
-                    continue
-
-                msg_id = msg.get("id")
-                # Match a response by "id + no method": qwen's own requests
-                # (e.g. session/request_permission) also carry an id from a
-                # counter that can collide with ours, so without the method
-                # check a colliding request would mis-resolve our prompt future
-                # and hang the turn.
-                if msg_id is not None and "method" not in msg and msg_id in self._pending:
-                    # Response to one of our requests.
-                    fut = self._pending.pop(msg_id)
-                    if not fut.done():
-                        fut.set_result(msg)
-                else:
-                    # Notification or server-initiated request → run_turn queue.
-                    await self._queue.put(msg)
-        except (asyncio.CancelledError, EOFError):
-            # Expected on shutdown (close() cancels this task) or stream EOF;
-            # exit quietly without surfacing an error.
-            pass
-        except Exception as exc:
-            logger.exception("qwen stdout reader error: %s", exc)
-            # Wake any pending futures with an error so callers don't block
-            # forever when the process dies unexpectedly.
-            for fut in self._pending.values():
-                if not fut.done():
-                    fut.set_exception(exc)
-            await self._queue.put({"type": "error", "message": describe_exception(exc)})
-
-    async def _send(self, msg: _AcpJsonObject) -> None:
-        """Write one newline-terminated JSON message to qwen stdin."""
-        assert self._proc and self._proc.stdin
-        encoded = (json.dumps(msg) + "\n").encode("utf-8")
-        async with self._write_lock:
-            self._proc.stdin.write(encoded)
-            await self._proc.stdin.drain()
-
-    async def _rpc(
-        self,
-        method: str,
-        params: _AcpJsonObject,
-        timeout: float = _INIT_TIMEOUT_SECONDS,
-    ) -> _AcpJsonObject:
-        """Send a JSON-RPC 2.0 request and await its response.
-
-        :param method: RPC method name, e.g. ``"initialize"``.
-        :param params: Request parameters.
-        :param timeout: Maximum seconds to wait for the response.
-        :returns: The full response message dict (containing ``"result"`` or
-            ``"error"``).
-        :raises asyncio.TimeoutError: If no response arrives within *timeout*.
-        :raises RuntimeError: If the process is not running.
-        """
-        self._rpc_id += 1
-        req_id = self._rpc_id
-        loop = asyncio.get_event_loop()
-        fut: asyncio.Future[_AcpJsonObject] = loop.create_future()
-        self._pending[req_id] = fut
-
-        request: _AcpJsonObject = {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": method,
-            "params": params,
-        }
-        await self._send(request)
-        try:
-            return await asyncio.wait_for(fut, timeout=timeout)
-        except TimeoutError:
-            self._pending.pop(req_id, None)
-            raise
-
     async def _notify(self, method: str, params: _AcpJsonObject) -> None:
         """Send a JSON-RPC 2.0 notification (no response expected)."""
         notification: _AcpJsonObject = {
@@ -835,247 +614,9 @@ class QwenExecutor(Executor):
     # Server-initiated requests (agent → client)
     # ------------------------------------------------------------------
 
-    async def _respond_to_agent_request(self, request: _AcpJsonObject) -> None:
-        """Answer a server-initiated ACP request from qwen.
-
-        qwen can drive the client mid-turn (e.g. permission prompts). A blanket
-        ``{"result": {}}`` reply would be wrong, so we branch on the method:
-
-        - ``session/request_permission`` — decide via Omnigent's TOOL_CALL
-          policy + human-consent elicitation (:meth:`_decide_permission`),
-          then select the matching allow/reject option. NOT a blind approve.
-        - ``fs/read_text_file`` / ``fs/write_text_file`` — when fs delegation is
-          advertised (an os_env is configured; see :attr:`_fs_delegation`), qwen
-          routes its file I/O here. Executed through the Omnigent OSEnvironment
-          so the spec's sandbox read/write roots are enforced at the Python
-          layer and the I/O flows through Omnigent rather than qwen touching
-          disk directly. With delegation off, these never arrive (qwen uses its
-          own tools) and would hit the ``method not found`` branch.
-        - anything else — reply with a JSON-RPC ``method not found`` error
-          rather than a bogus success, so qwen fails loudly instead of acting
-          on empty data.
-
-        :param request: The decoded JSON-RPC request object (has ``id`` and
-            ``method``).
-        """
-        req_id = request.get("id")
-        method = request.get("method", "")
-        params = request.get("params", {}) or {}
-        # Log every server-initiated request so DEBUG reveals whether qwen
-        # actually delegates permissions/fs to us (vs handling them itself).
-        logger.debug("qwen agent request: method=%s id=%s", method, req_id)
-
-        result: _AcpJsonObject | None = None
-        error: _AcpJsonObject | None = None
-
-        try:
-            if method == "session/request_permission":
-                allow = await self._decide_permission(params)
-                result = {"outcome": self._permission_outcome(params, allow=allow)}
-            elif method == "fs/read_text_file" and self._fs_delegation:
-                result = await self._handle_fs_read(params)
-            elif method == "fs/write_text_file" and self._fs_delegation:
-                result = await self._handle_fs_write(params)
-            else:
-                error = {
-                    "code": -32601,
-                    "message": f"omnigent: unsupported ACP request method {method!r}",
-                }
-        except _AcpRequestError as exc:
-            # A handler-raised, client-facing failure (e.g. file not found):
-            # forward its specific code/message so qwen maps it correctly.
-            error = {"code": exc.code, "message": exc.message}
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("qwen agent request %s failed: %s", method, exc)
-            error = {"code": -32603, "message": f"{method} failed: {exc}"}
-
-        reply: _AcpJsonObject = {"jsonrpc": "2.0", "id": req_id}
-        if error is not None:
-            reply["error"] = error
-        else:
-            reply["result"] = result
-        await self._send(reply)
-
     # ------------------------------------------------------------------
     # Filesystem delegation (qwen → client, when fs capability advertised)
     # ------------------------------------------------------------------
-
-    async def _ensure_os_environment(self) -> OSEnvironment:
-        """Lazily create the OSEnvironment backing fs delegation.
-
-        Created on the first delegated op (not at construction) so a turn that
-        never touches files pays nothing, and torn down in :meth:`close`.
-
-        :returns: The live OSEnvironment for this executor's os_env spec.
-        :raises _AcpRequestError: When no usable os_env can be created — surfaced
-            to qwen as an internal error rather than crashing the turn.
-        """
-        if self._os_environment is None:
-            env = create_os_environment(self._os_env)
-            if env is None:
-                raise _AcpRequestError(-32603, "omnigent: no os_env for fs delegation")
-            self._os_environment = env
-        return self._os_environment
-
-    async def _fs_call_policy_denies(self, tool_name: str, args: _AcpJsonObject) -> bool:
-        """Call-phase gate for a delegated fs side effect, evaluated before it runs."""
-        policy_eval = getattr(self, "_policy_evaluator", None)
-        if policy_eval is None:
-            return False
-        try:
-            # A write carries the session cwd, so worktree_guard can place absolute paths.
-            data: dict[str, object] = {"name": tool_name, "arguments": args}
-            if tool_name == "write_text_file":
-                data["cwd"] = self._cwd
-            verdict = await policy_eval("PHASE_TOOL_CALL", data)
-        except Exception as exc:  # noqa: BLE001 — call phase fails closed for side effects
-            logger.warning("qwen TOOL_CALL policy eval failed for %s: %s", tool_name, exc)
-            return True
-        return getattr(verdict, "action", None) in ("POLICY_ACTION_DENY", "POLICY_ACTION_ASK")
-
-    async def _fs_result_policy_denies(self, tool_name: str, result: Any) -> bool:
-        """Result-phase check on delegated fs results before they reach the model."""
-        policy_eval = getattr(self, "_policy_evaluator", None)
-        if policy_eval is None:
-            return False
-        try:
-            verdict = await policy_eval("PHASE_TOOL_RESULT", {"result": result})
-        except Exception as exc:  # noqa: BLE001 — result phase fails open
-            logger.warning("qwen TOOL_RESULT policy eval failed for %s: %s", tool_name, exc)
-            return False
-        return getattr(verdict, "action", None) == "POLICY_ACTION_DENY"
-
-    def _record_fs_op(
-        self,
-        tool_name: str,
-        args: _AcpJsonObject,
-        *,
-        status: ToolCallStatus,
-        result: Any = None,
-        error: str | None = None,
-    ) -> None:
-        """Buffer a paired ToolCallRequest + ToolCallComplete for a delegated fs op."""
-        call_id = f"fsacp_{secrets.token_hex(8)}"
-        self._fs_events.append(
-            ToolCallRequest(name=tool_name, args=args, metadata={"call_id": call_id})
-        )
-        self._fs_events.append(
-            ToolCallComplete(
-                name=tool_name,
-                status=status,
-                result=result,
-                error=error,
-                metadata={"call_id": call_id},
-            )
-        )
-
-    async def _handle_fs_read(self, params: _AcpJsonObject) -> _AcpJsonObject:
-        """Serve an ACP ``fs/read_text_file`` by reading through the OSEnvironment.
-
-        ACP params: ``{path, line?, limit?}`` where ``line`` is a 1-based start
-        line and ``limit`` a max line count (both optional → whole file). Maps
-        onto :meth:`OSEnvironment.read`'s ``offset`` / ``limit``. The op is
-        recorded onto the turn stream. Call-phase policy gates the read by path
-        before it runs, and the returned content runs through result-phase policy
-        before it reaches qwen.
-        """
-        path = params.get("path")
-        if not isinstance(path, str) or not path:
-            raise _AcpRequestError(-32602, "fs/read_text_file requires a string 'path'")
-        line = params.get("line")
-        limit = params.get("limit")
-        offset = line if isinstance(line, int) and line >= 1 else 1
-        read_limit = limit if isinstance(limit, int) and limit >= 1 else None
-        args: _AcpJsonObject = {"path": path}
-        if line is not None:
-            args["line"] = line
-        if limit is not None:
-            args["limit"] = limit
-
-        if await self._fs_call_policy_denies("read_text_file", args):
-            self._record_fs_op(
-                "read_text_file", args, status=ToolCallStatus.BLOCKED, error="blocked by policy"
-            )
-            raise _AcpRequestError(-32603, f"{path}: blocked by policy")
-
-        try:
-            env = await self._ensure_os_environment()
-            read_result = await env.read(path, offset=offset, limit=read_limit)
-            if "error" in read_result:
-                message = str(read_result["error"])
-                code = (
-                    _ACP_RESOURCE_NOT_FOUND_CODE if _looks_like_missing_file(message) else -32603
-                )
-                raise _AcpRequestError(code, message)
-            if read_result.get("encoding") != "utf-8":
-                raise _AcpRequestError(-32603, f"{path}: not a UTF-8 text file")
-        except _AcpRequestError as exc:
-            self._record_fs_op(
-                "read_text_file", args, status=ToolCallStatus.ERROR, error=exc.message
-            )
-            raise
-
-        content = read_result.get("content", "")
-        if await self._fs_result_policy_denies("read_text_file", content):
-            self._record_fs_op(
-                "read_text_file",
-                args,
-                status=ToolCallStatus.BLOCKED,
-                error="blocked by content policy",
-            )
-            raise _AcpRequestError(-32603, f"{path}: blocked by content policy")
-        self._record_fs_op(
-            "read_text_file", args, status=ToolCallStatus.SUCCESS, result={"content": content}
-        )
-        return {"content": content}
-
-    async def _handle_fs_write(self, params: _AcpJsonObject) -> _AcpJsonObject:
-        """Serve an ACP ``fs/write_text_file`` by writing through the OSEnvironment.
-
-        ACP params: ``{path, content}``. The write goes through the helper, so
-        the spec's sandbox write roots are enforced at the Python layer. The op
-        is recorded onto the turn stream, and call-phase policy gates the write
-        before it runs. Result-phase policy evaluates the write result after the
-        side effect; a denial refuses the response without undoing the write.
-        """
-        path = params.get("path")
-        content = params.get("content")
-        if not isinstance(path, str) or not path:
-            raise _AcpRequestError(-32602, "fs/write_text_file requires a string 'path'")
-        if not isinstance(content, str):
-            raise _AcpRequestError(-32602, "fs/write_text_file requires string 'content'")
-        args: _AcpJsonObject = {"path": path, "content": content}
-
-        if await self._fs_call_policy_denies("write_text_file", args):
-            self._record_fs_op(
-                "write_text_file",
-                args,
-                status=ToolCallStatus.BLOCKED,
-                error="blocked by policy",
-            )
-            raise _AcpRequestError(-32603, f"{path}: blocked by policy")
-        try:
-            env = await self._ensure_os_environment()
-            write_result = await env.write(path, content)
-            if "error" in write_result:
-                raise _AcpRequestError(-32603, str(write_result["error"]))
-        except _AcpRequestError as exc:
-            self._record_fs_op(
-                "write_text_file", args, status=ToolCallStatus.ERROR, error=exc.message
-            )
-            raise
-        if await self._fs_result_policy_denies("write_text_file", write_result):
-            self._record_fs_op(
-                "write_text_file",
-                args,
-                status=ToolCallStatus.BLOCKED,
-                error="blocked by result policy",
-            )
-            raise _AcpRequestError(-32603, f"{path}: blocked by result policy")
-        self._record_fs_op(
-            "write_text_file", args, status=ToolCallStatus.SUCCESS, result=write_result
-        )
-        return {}
 
     @staticmethod
     def _extract_tool_call(params: _AcpJsonObject) -> tuple[str, _AcpJsonObject]:
@@ -1093,105 +634,6 @@ class QwenExecutor(Executor):
         if not isinstance(args, dict):
             args = {}
         return str(name), args
-
-    async def _decide_permission(self, params: _AcpJsonObject) -> bool:
-        """Decide allow/deny for a permission request — policy then elicitation.
-
-        Mirrors ``ClaudeSDKExecutor``'s ``can_use_tool`` gate, composed of two
-        independent checks read from the adapter-installed bridges:
-
-        1. **TOOL_CALL policy** (:attr:`_policy_evaluator`): a hard
-           ``POLICY_ACTION_DENY`` denies; ``POLICY_ACTION_ASK`` defers to
-           elicitation (and **fails closed** — deny — when no elicitation
-           handler is wired); ``ALLOW`` / unspecified falls through.
-        2. **Human-consent elicitation** (:attr:`_elicitation_handler`): routes
-           to the user via ``ctx.elicit`` and returns their accept/deny.
-
-        When neither bridge is wired (standalone use / unit tests), falls back
-        to allow so direct use of the executor isn't blocked. In normal runner
-        operation the adapter always installs both, so destructive actions are
-        gated rather than blindly approved.
-
-        :param params: The ``session/request_permission`` params.
-        :returns: ``True`` to allow the tool call, ``False`` to deny it.
-        """
-        tool_name, tool_input = self._extract_tool_call(params)
-        handler = getattr(self, "_elicitation_handler", None)
-        policy_eval = getattr(self, "_policy_evaluator", None)
-
-        if policy_eval is not None:
-            action: str | None
-            try:
-                verdict = await policy_eval(
-                    "PHASE_TOOL_CALL",
-                    {"name": tool_name, "arguments": decode_json_object_arguments(tool_input)},
-                )
-                action = getattr(verdict, "action", None)
-            except Exception as exc:  # noqa: BLE001 — fail open to elicitation
-                logger.warning("qwen TOOL_CALL policy eval failed for %s: %s", tool_name, exc)
-                action = None
-            if action == "POLICY_ACTION_DENY":
-                logger.info("qwen permission denied by policy: tool=%s", tool_name)
-                return False
-            if action == "POLICY_ACTION_ASK":
-                if handler is None:
-                    logger.warning(
-                        "qwen TOOL_CALL policy ASK with no elicitation handler; denying tool=%s",
-                        tool_name,
-                    )
-                    return False
-                allowed = bool(await handler(tool_name, tool_input))
-                logger.info(
-                    "qwen permission %s by user (policy ASK): tool=%s",
-                    "allowed" if allowed else "denied",
-                    tool_name,
-                )
-                return allowed
-            # ALLOW / UNSPECIFIED / unknown → fall through to elicitation.
-
-        if handler is not None:
-            allowed = bool(await handler(tool_name, tool_input))
-            logger.info(
-                "qwen permission %s by user: tool=%s",
-                "allowed" if allowed else "denied",
-                tool_name,
-            )
-            return allowed
-
-        # No gates wired (standalone / tests) — allow.
-        logger.debug("qwen permission allowed (no policy/elicitation wired): tool=%s", tool_name)
-        return True
-
-    @staticmethod
-    def _permission_outcome(params: _AcpJsonObject, *, allow: bool) -> _AcpJsonObject:
-        """Map an allow/deny decision to an ACP permission ``outcome``.
-
-        On allow, prefer a once-scoped grant (``allow_once``) over
-        ``allow_always`` so we never persist a blanket "always allow". On deny,
-        pick a ``reject_*`` option, or ``cancelled`` when none is offered.
-        """
-        options = [o for o in (params.get("options") or []) if isinstance(o, dict)]
-
-        def _pick(*kinds: str) -> _AcpJsonObject | None:
-            for kind in kinds:  # exact-kind preference order
-                for opt in options:
-                    if opt.get("kind") == kind:
-                        return opt
-            return None
-
-        if allow:
-            chosen = _pick("allow_once", "allow_always") or next(
-                (o for o in options if "allow" in str(o.get("kind", ""))), None
-            )
-            if chosen is None:  # no allow option offered — fail safe
-                return {"outcome": "cancelled"}
-        else:
-            chosen = _pick("reject_once", "reject_always") or next(
-                (o for o in options if "reject" in str(o.get("kind", ""))), None
-            )
-            if chosen is None:  # no explicit reject option — cancel
-                return {"outcome": "cancelled"}
-        return {"outcome": "selected", "optionId": chosen.get("optionId")}
 
     @staticmethod
     def _accumulate_usage(acc: dict[str, int], update: _AcpJsonObject) -> None:
@@ -1236,148 +678,6 @@ class QwenExecutor(Executor):
         if cached:
             acc["cache_read_input_tokens"] = acc.get("cache_read_input_tokens", 0) + cached
 
-    @staticmethod
-    def _image_blocks_from_content(content: object) -> list[_AcpJsonObject]:
-        """Build ACP ``image`` prompt blocks from a message's ``input_image`` blocks.
-
-        The runner resolves a ``file_id`` into an inline ``image_url`` (or
-        ``file_data``) ``data:image/…;base64,…`` URI before the message reaches
-        us; we peel that into ACP's ``{"type": "image", "mimeType", "data"}``
-        shape. External URLs and non-image payloads are skipped (they're handled
-        as text / markers by :meth:`_text_from_blocks`).
-
-        :param content: A message's ``content`` (block list, or non-list → none).
-        :returns: A list of ACP image content blocks (possibly empty).
-        """
-        out: list[_AcpJsonObject] = []
-        if not isinstance(content, list):
-            return out
-        for block in content:
-            if not isinstance(block, dict) or block.get("type") != "input_image":
-                continue
-            parsed = _parse_image_data_uri(block.get("image_url") or block.get("file_data"))
-            if parsed:
-                mime, data = parsed
-                out.append({"type": "image", "mimeType": mime, "data": data})
-        return out
-
-    @staticmethod
-    def _text_from_blocks(
-        blocks: list[object],
-        *,
-        emit_image_marker: bool = False,
-    ) -> str:
-        """Extract prompt text from a Responses-API content-block list.
-
-        The harness adapter passes a content **list** (rather than a plain
-        string) whenever a message carries a non-text block — e.g. a file
-        attachment becomes ``[{"type": "input_text", …}, {"type":
-        "input_file", …}]``. ACP's ``session/prompt`` is text-only, so we
-        fold each block into text:
-
-        - ``input_text`` / ``output_text`` / ``text`` → the text verbatim.
-        - ``input_file`` → the file's inlined content (fenced with a labeled
-          ``--- attached file: <name> ---`` header/footer) when the runner
-          resolved it into a text ``file_data`` data URI; otherwise a
-          ``[attached file: <name>]`` marker so the attachment isn't silently
-          dropped. The fence keeps the action request and the file body
-          separate — bare-appending raw content derails weaker models into
-          narrating tool calls as prose (full file delivery via ``file_id`` and
-          audio input are deferred — see docs/QWEN_FOLLOWUPS.md).
-        - ``input_image`` → handled out-of-band as a real ACP ``image`` prompt
-          block (:meth:`_image_blocks_from_content`); this fold emits a
-          ``[attached image: <name>]`` marker only when *emit_image_marker* is
-          set (qwen lacks image capability), so the image isn't silently lost.
-
-        Crucially, the block ``type`` is ``input_text`` (not ``text``): the
-        previous ``type == "text"`` filter matched nothing, dropping the whole
-        message — text and file alike — whenever an attachment was present.
-
-        :param blocks: The message ``content`` list.
-        :param emit_image_marker: When ``True``, append a ``[attached image:
-            …]`` marker for each ``input_image`` (used when qwen can't accept a
-            real image block); when ``False``, skip images here (the caller
-            forwards them as ACP image blocks).
-        :returns: The concatenated prompt text (may be empty).
-        """
-        parts: list[str] = []
-        for block in blocks:
-            if not isinstance(block, dict):
-                continue
-            btype = block.get("type")
-            if btype in ("input_text", "output_text", "text"):
-                text = block.get("text")
-                if isinstance(text, str) and text:
-                    parts.append(text)
-            elif btype == "input_file":
-                name = block.get("filename") or block.get("file_id") or "file"
-                inlined = _inline_text_file_data(block.get("file_data"))
-                if inlined:
-                    # Fence the content with a labeled header/footer so the model
-                    # reads it as an *attachment*, not as instructions. Bare-
-                    # appending the raw text derails weaker models (notably
-                    # qwen3-coder:free): they lose the tool-calling thread and
-                    # narrate the shell command as prose instead of emitting a
-                    # structured call. Fencing keeps the action request and the
-                    # file body visually separate. See docs/QWEN_FOLLOWUPS.md.
-                    parts.append(
-                        f"--- attached file: {name} ---\n{inlined}\n--- end of {name} ---"
-                    )
-                else:
-                    parts.append(f"[attached file: {name}]")
-            elif btype == "input_image" and emit_image_marker:
-                # Only when qwen can't take a real image block (capability off):
-                # leave a marker so the image isn't silently dropped. When it
-                # can, the image is sent via _image_blocks_from_content instead.
-                name = block.get("filename") or block.get("file_id")
-                parts.append(f"[attached image: {name}]" if name else "[attached image]")
-            # input_audio: no audio over the ACP text prompt yet (deferred —
-            # see docs/QWEN_FOLLOWUPS.md).
-        return "\n".join(parts)
-
-    @classmethod
-    def _history_prefix(cls, prior: Sequence[object]) -> str:
-        """Serialize prior conversation turns into a text prefix.
-
-        On a *fresh* ACP session (the first turn of a newly spawned/respawned
-        ``qwen --acp`` process, or after a ``Session not found`` reset) qwen
-        holds none of the earlier conversation — its context lived in the dead
-        subprocess. Since :meth:`run_turn` normally sends only the latest user
-        turn (relying on the persistent session to retain history), we'd lose
-        everything before the switch. Replaying the transcript as a labeled
-        ``role: content`` block restores that context, mirroring
-        ``ClaudeSDKExecutor._build_prompt``. A ``/model`` switch respawns the
-        subprocess (see HarnessProcessManager), so this is what keeps a
-        mid-conversation model change from dropping the thread.
-
-        :param prior: The conversation turns *before* the latest user message
-            (each an inner ``Message`` dict).
-        :returns: A ``"Conversation so far: …"`` text block, or ``""`` when
-            there is nothing to replay.
-        """
-        lines = ["Conversation so far:"]
-        for msg in prior:
-            if not isinstance(msg, dict):
-                continue
-            role = str(msg.get("role", "user")).replace("_", " ")
-            raw = msg.get("content")
-            if raw is None:
-                content = ""
-            elif isinstance(raw, str):
-                content = raw
-            elif isinstance(raw, list):
-                # Reuse the block folder so prior file/image turns render the
-                # same way they did when first sent (fenced files, markers).
-                content = cls._text_from_blocks(raw, emit_image_marker=True)
-            else:
-                content = json.dumps(raw, ensure_ascii=True)
-            lines.append(f"{role}: {content}")
-        lines.append("")
-        lines.append(
-            "Respond to the latest user message, using the conversation above as context."
-        )
-        return "\n".join(lines)
-
     # ------------------------------------------------------------------
     # Executor interface
     # ------------------------------------------------------------------
@@ -1401,10 +701,6 @@ class QwenExecutor(Executor):
             proc.terminate()
             return True
         return False
-
-    def preserves_empty_initiating_message(self) -> bool:
-        """Keep the initiating item identity even when its ACP prompt is empty."""
-        return True
 
     async def run_turn(
         self,
@@ -1742,9 +1038,6 @@ class QwenExecutor(Executor):
         )
         # Then take what other sessions or the host qwen refreshed meanwhile.
         self._refresh_logins()
-
-    async def close_session(self, session_key: str) -> None:
-        """Close a named session (no-op; sessions are per-process)."""
 
     async def close(self) -> None:
         """Terminate the qwen subprocess and clean up."""

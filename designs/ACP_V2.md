@@ -98,9 +98,19 @@ Done:
 - A turn that the agent starts itself, as when a background job finishes, runs in the
   runner like any other: it shows as it happens, takes messages and can be stopped.
 
+- The v1 clients share their code. Kimi is an `AcpExecutor`; Goose and Qwen, which differ
+  from it in how they judge file access and name tools, share `AcpVendorClient`.
+
 Next:
 
-1. Goose, Qwen and Kimi each keep their own v1 client. Fold them into `AcpExecutor`.
+1. Run every harness once with its real CLI or SDK (see the end of this section).
+2. Make Goose and Qwen configurations of `AcpExecutor`. What it lacks: call and result
+   policy on delegated file access, with the access shown on the turn; each agent's own
+   name for the tool in a permission request; Qwen's login copies and per-message usage.
+3. Let `omnigent/runner/app.py` use `AcpClient` directly, and delete `http_facade.py` and
+   `http_events.py`.
+4. Give the built-in ACP command lines (`omnigent/acp_cli_harnesses.py`) a protocol
+   version, when the first of them speaks v2.
 
 Omnigent's own tools reach a v2 agent as an MCP server in `session/new`, if it takes stdio
 servers and its row leaves `omnigent_mcp` on. The runner hosts the server and runs each

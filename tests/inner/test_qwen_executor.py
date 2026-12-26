@@ -2274,7 +2274,7 @@ def test_image_blocks_from_content_uses_file_data_fallback() -> None:
 
 def test_parse_image_data_uri_edge_cases() -> None:
     """Malformed / non-image data URIs return None rather than raising."""
-    from omnigent.inner.qwen_executor import _parse_image_data_uri
+    from omnigent.acp.content import _parse_image_data_uri
 
     assert _parse_image_data_uri("data:image/png;base64") is None  # no comma
     assert _parse_image_data_uri("data:image/png;base64,") is None  # empty payload

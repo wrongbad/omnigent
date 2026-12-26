@@ -1368,7 +1368,7 @@ async def test_run_turn_tracks_context_window_from_usage_update() -> None:
 
 
 def test_inline_text_file_data_variants() -> None:
-    from omnigent.inner.goose_executor import _inline_text_file_data
+    from omnigent.acp.content import _inline_text_file_data
 
     assert _inline_text_file_data("plain text") == "plain text"  # non-data-URI passthrough
     assert _inline_text_file_data("") == ""

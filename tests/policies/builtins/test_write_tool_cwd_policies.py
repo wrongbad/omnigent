@@ -7,11 +7,10 @@ from typing import Any
 
 import pytest
 
+from omnigent.inner.acp_vendor_client import AcpRequestError
 from omnigent.inner.executor import ToolCallComplete, ToolCallStatus
 from omnigent.inner.goose_executor import GooseExecutor
-from omnigent.inner.goose_executor import _AcpRequestError as GooseRequestError
 from omnigent.inner.qwen_executor import QwenExecutor
-from omnigent.inner.qwen_executor import _AcpRequestError as QwenRequestError
 from omnigent.native.native_policy_hook import hook_payload_to_evaluation_request
 from omnigent.policies.builtins.orchestration import read_only_os, worktree_guard
 from omnigent.policies.builtins.safety import apply_patch_targets, ask_on_os_tools
@@ -138,15 +137,10 @@ def test_acp_read_approved_at_the_ask_is_served(executor_cls: type[Any]) -> None
     assert env.reads == ["notes.md"]
 
 
-@pytest.mark.parametrize(
-    ("executor_cls", "request_error"),
-    [(GooseExecutor, GooseRequestError), (QwenExecutor, QwenRequestError)],
-)
-def test_acp_read_declined_at_the_ask_is_blocked_before_it_reads(
-    executor_cls: type[Any], request_error: type[Exception]
-) -> None:
+@pytest.mark.parametrize("executor_cls", [GooseExecutor, QwenExecutor])
+def test_acp_read_declined_at_the_ask_is_blocked_before_it_reads(executor_cls: type[Any]) -> None:
     executor, env = _acp_executor_with_read_gate(executor_cls, "POLICY_ACTION_DENY")
-    with pytest.raises(request_error, match="blocked by policy"):
+    with pytest.raises(AcpRequestError, match="blocked by policy"):
         asyncio.run(executor._handle_fs_read({"path": "notes.md"}))
     assert env.reads == []
     completions = [e for e in executor._fs_events if isinstance(e, ToolCallComplete)]

@@ -69,6 +69,7 @@ from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp, bridge_tool_names
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
 from omnigent.inner.acp_subagents import SubAgentActivity, SubAgentStart, read_subagent_events
+from omnigent.inner.acp_vendor_client import AcpRequestError, looks_like_missing_file
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
@@ -274,37 +275,6 @@ class AcpAgentConfig:
 
 class _AcpModelSwitchError(RuntimeError):
     """A rejected model selection, before the ACP prompt is sent."""
-
-
-class _AcpRequestError(Exception):
-    """A handler failure to return as a JSON-RPC error on a server request.
-
-    Carries the JSON-RPC ``code`` / ``message`` so the dispatch in
-    :meth:`AcpExecutor._respond_to_agent_request` can build the error reply
-    without each handler assembling the wire envelope itself.
-    """
-
-    def __init__(self, code: int, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-
-
-def _looks_like_missing_file(message: str) -> bool:
-    """Heuristic: does an os_env error message indicate a missing path?
-
-    The os_env helper returns failures as ``{"error": "<str>"}`` rather than
-    typed exceptions, so the message text is the only signal that a read missed
-    because the file is absent. Used to map onto the ENOENT code so the model
-    sees "file not found".
-    """
-    lowered = message.lower()
-    return (
-        "no such file" in lowered
-        or "errno 2" in lowered
-        or "not found" in lowered
-        or "does not exist" in lowered
-    )
 
 
 def _is_auth_required_error(error: object) -> bool:
@@ -1050,7 +1020,7 @@ class AcpExecutor(PermissionGate, Executor):
                     "code": -32601,
                     "message": f"omnigent: unsupported ACP request method {method!r}",
                 }
-        except _AcpRequestError as exc:
+        except AcpRequestError as exc:
             error = {"code": exc.code, "message": exc.message}
         except Exception as exc:  # noqa: BLE001
             logger.debug("acp[%s] agent request %s failed: %s", self._config.name, method, exc)
@@ -1072,7 +1042,7 @@ class AcpExecutor(PermissionGate, Executor):
         if self._os_environment is None:
             env = create_os_environment(self._os_env)
             if env is None:
-                raise _AcpRequestError(-32603, "omnigent: no os_env for fs delegation")
+                raise AcpRequestError(-32603, "omnigent: no os_env for fs delegation")
             self._os_environment = env
         return self._os_environment
 
@@ -1084,7 +1054,7 @@ class AcpExecutor(PermissionGate, Executor):
         """
         path = params.get("path")
         if not isinstance(path, str) or not path:
-            raise _AcpRequestError(-32602, "fs/read_text_file requires a string 'path'")
+            raise AcpRequestError(-32602, "fs/read_text_file requires a string 'path'")
         line = params.get("line")
         limit = params.get("limit")
         offset = line if isinstance(line, int) and line >= 1 else 1
@@ -1094,10 +1064,10 @@ class AcpExecutor(PermissionGate, Executor):
         result = await env.read(path, offset=offset, limit=read_limit)
         if "error" in result:
             message = str(result["error"])
-            code = _ACP_RESOURCE_NOT_FOUND_CODE if _looks_like_missing_file(message) else -32603
-            raise _AcpRequestError(code, message)
+            code = _ACP_RESOURCE_NOT_FOUND_CODE if looks_like_missing_file(message) else -32603
+            raise AcpRequestError(code, message)
         if result.get("encoding") != "utf-8":
-            raise _AcpRequestError(-32603, f"{path}: not a UTF-8 text file")
+            raise AcpRequestError(-32603, f"{path}: not a UTF-8 text file")
         return {"content": result.get("content", "")}
 
     async def _handle_fs_write(self, params: _AcpJsonObject) -> _AcpJsonObject:
@@ -1109,14 +1079,14 @@ class AcpExecutor(PermissionGate, Executor):
         path = params.get("path")
         content = params.get("content")
         if not isinstance(path, str) or not path:
-            raise _AcpRequestError(-32602, "fs/write_text_file requires a string 'path'")
+            raise AcpRequestError(-32602, "fs/write_text_file requires a string 'path'")
         if not isinstance(content, str):
-            raise _AcpRequestError(-32602, "fs/write_text_file requires string 'content'")
+            raise AcpRequestError(-32602, "fs/write_text_file requires string 'content'")
 
         env = await self._ensure_os_environment()
         result = await env.write(path, content)
         if "error" in result:
-            raise _AcpRequestError(-32603, str(result["error"]))
+            raise AcpRequestError(-32603, str(result["error"]))
         return {}
 
     # ------------------------------------------------------------------

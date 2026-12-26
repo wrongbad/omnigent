@@ -818,7 +818,6 @@ def test_endpoint_uds_variant_shape() -> None:
     ep = _HarnessEndpoint(socket_path=Path("/tmp/x/conv.sock"))
     assert ep.is_uds is True
     assert ep.spawn_args() == ["--socket", str(Path("/tmp/x/conv.sock"))]
-    assert ep.base_url == "http://harness.local"
 
 
 @pytest.mark.parametrize(
@@ -830,7 +829,22 @@ def test_endpoint_tcp_variant_shape(host: str, authority: str) -> None:
     ep = _HarnessEndpoint(host=host, port=54321)
     assert ep.is_uds is False
     assert ep.spawn_args() == ["--bind", authority]
-    assert ep.base_url == f"http://{authority}"
+
+
+async def test_endpoint_connects_to_a_tcp_listener() -> None:
+    """The streams the parent opens reach whatever listens at the endpoint."""
+    from omnigent.runtime.harnesses.process_manager import _HarnessEndpoint
+
+    async def greet(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        writer.write(b"hello\n")
+        writer.close()
+
+    async with await asyncio.start_server(greet, "127.0.0.1", 0) as server:
+        ep = _HarnessEndpoint(host="127.0.0.1", port=server.sockets[0].getsockname()[1])
+        assert await ep.can_connect()
+        reader, writer = await ep.open_streams()
+        assert await reader.readline() == b"hello\n"
+        writer.close()
 
 
 def test_endpoint_create_picks_platform_transport() -> None:

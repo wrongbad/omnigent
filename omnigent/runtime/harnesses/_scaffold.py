@@ -43,7 +43,7 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
@@ -911,8 +911,14 @@ def _live_mcp_detail(exc: BaseException) -> str:
     return str(exc).strip()[:_LIVE_MCP_DETAIL_MAX_CHARS]
 
 
-def _live_mcp_failure(status_code: int, error: str) -> JSONResponse:
-    return JSONResponse({"error": error}, status_code=status_code)
+def _live_mcp_failure(status_code: int, error: str) -> dict[str, Any]:
+    return {"status": status_code, "body": {"error": error}}
+
+
+def _live_mcp_unsupported() -> dict[str, Any]:
+    result = _live_mcp_failure(status.HTTP_404_NOT_FOUND, "unsupported")
+    result["body"]["detail"] = "This harness does not report MCP status."
+    return result
 
 
 class HarnessApp:
@@ -1254,16 +1260,11 @@ class HarnessApp:
         return router
 
     def _live_mcp_request_error(self, request: Request, conversation_id: str) -> Response | None:
-        """Authorize a live-MCP request; refuse one this harness cannot answer."""
+        """Authorize a live-MCP request."""
         denied = self._check_auth(request)
         if denied is not None:
             return denied
         self._check_conversation_id(request, conversation_id)
-        if not self.supports_live_mcp_control():
-            return JSONResponse(
-                {"error": "unsupported", "detail": "This harness does not report MCP status."},
-                status_code=status.HTTP_404_NOT_FOUND,
-            )
         return None
 
     async def _get_live_mcp_status(self, conversation_id: str, request: Request) -> Response:
@@ -1271,6 +1272,21 @@ class HarnessApp:
         refused = self._live_mcp_request_error(request, conversation_id)
         if refused is not None:
             return refused
+        result = await self.live_mcp_status_result()
+        return JSONResponse(result["body"], status_code=result["status"])
+
+    async def _post_live_mcp_reconnect(self, conversation_id: str, request: Request) -> Response:
+        """Handle ``POST /v1/sessions/{conversation_id}/mcp-reconnect`` with ``{"name": ...}``."""
+        refused = self._live_mcp_request_error(request, conversation_id)
+        if refused is not None:
+            return refused
+        result = await self.live_mcp_reconnect_result(await _live_mcp_server_name(request))
+        return JSONResponse(result["body"], status_code=result["status"])
+
+    async def live_mcp_status_result(self) -> dict[str, Any]:
+        """The harness's MCP connections, or why not, as ``{"status", "body"}``."""
+        if not self.supports_live_mcp_control():
+            return _live_mcp_unsupported()
         try:
             statuses = await self.live_mcp_statuses()
         except TimeoutError:
@@ -1278,22 +1294,17 @@ class HarnessApp:
         except Exception:
             _logger.warning("Reading live MCP status failed", exc_info=True)
             return _live_mcp_failure(status.HTTP_502_BAD_GATEWAY, "mcp_status_failed")
-        return JSONResponse(_live_mcp_body(statuses))
+        return {"status": status.HTTP_200_OK, "body": _live_mcp_body(statuses)}
 
-    async def _post_live_mcp_reconnect(self, conversation_id: str, request: Request) -> Response:
-        """Handle ``POST /v1/sessions/{conversation_id}/mcp-reconnect`` with ``{"name": ...}``.
-
-        Answers with the connections as they stand after the reconnect.
-        """
-        refused = self._live_mcp_request_error(request, conversation_id)
-        if refused is not None:
-            return refused
-        server_name = await _live_mcp_server_name(request)
-        if server_name is None:
+    async def live_mcp_reconnect_result(self, name: object) -> dict[str, Any]:
+        """Reconnect the MCP server *name*; its connections afterwards, or why not."""
+        if not self.supports_live_mcp_control():
+            return _live_mcp_unsupported()
+        if not isinstance(name, str) or not name.strip():
             return _live_mcp_failure(status.HTTP_400_BAD_REQUEST, "invalid_request")
         reconnect_error: str | None = None
         try:
-            await self.reconnect_live_mcp_server(server_name)
+            await self.reconnect_live_mcp_server(name)
         except LiveMcpHarnessNotRunning:
             return _live_mcp_failure(status.HTTP_409_CONFLICT, "harness_not_running")
         except LiveMcpServerUnknown:
@@ -1301,11 +1312,11 @@ class HarnessApp:
         except TimeoutError:
             return _live_mcp_failure(status.HTTP_504_GATEWAY_TIMEOUT, "mcp_reconnect_timeout")
         except LiveMcpReconnectRefused as exc:
-            _logger.info("The harness refused to reconnect MCP server %r: %s", server_name, exc)
+            _logger.info("The harness refused to reconnect MCP server %r: %s", name, exc)
             reconnect_error = _live_mcp_detail(exc) or "Reconnect failed."
         except Exception:
             # Other failures can carry internal detail, so only the log gets it.
-            _logger.warning("Reconnecting MCP server %r failed", server_name, exc_info=True)
+            _logger.warning("Reconnecting MCP server %r failed", name, exc_info=True)
             return _live_mcp_failure(status.HTTP_502_BAD_GATEWAY, "mcp_reconnect_failed")
         body: dict[str, Any]
         try:
@@ -1316,7 +1327,7 @@ class HarnessApp:
             body = {"running": True, "servers": [], "status_unavailable": True}
         if reconnect_error is not None:
             body["reconnect_error"] = reconnect_error
-        return JSONResponse(body)
+        return {"status": status.HTTP_200_OK, "body": body}
 
     def _check_conversation_id(self, request: Request, conversation_id: str) -> None:
         """
@@ -1525,30 +1536,44 @@ class HarnessApp:
         session_id: str | None = None,
         factory_role_automation: bool = False,
     ) -> StreamingResponse | Response:
+        """Answer a ``message`` event: a stream for a new turn, 204 for an injection."""
+        ctx = await self.begin_turn(
+            request, session_id=session_id, factory_role_automation=factory_role_automation
+        )
+        if ctx is None:
+            return Response(status_code=status.HTTP_204_NO_CONTENT)
+        return StreamingResponse(
+            self._stream_turn(request, ctx, model=request.model or ""),
+            media_type="text/event-stream",
+        )
+
+    def accepts_injection(self) -> bool:
+        """Whether a message sent now would go to the running turn."""
+        return self._active_turn_ctx is not None and not self._active_turn_ctx.cancelled.is_set()
+
+    async def begin_turn(
+        self,
+        request: CreateResponseRequest,
+        *,
+        session_id: str | None = None,
+        factory_role_automation: bool = False,
+        response_id: str | None = None,
+    ) -> TurnContext | None:
         """
-        Start a new turn or inject into the in-flight one.
+        Register a new turn, or inject into the in-flight one.
 
-        Invoked by :meth:`_post_session_event` for ``message``
-        events. Three cases:
-
-        1. ``previous_response_id`` matches an in-flight turn →
-           in-band injection: enqueue the request body on that
-           turn's injection queue, return 204.
+        1. ``previous_response_id`` matches an in-flight turn, or a turn is
+           streaming and the request names none: the request goes on that turn's
+           injection queue.
         2. A runner steer (``injection_id`` set) with no live turn to
-           inject into → refuse with 409; the runner replays it as its
-           continuation turn.
-        3. Scaffold is shutting down → refuse with 503.
-        4. Otherwise → start a new turn: allocate ``response_id``,
-           build a :class:`TurnContext`, register it in
-           ``_in_flight``, and return a streaming SSE response
-           that runs ``run_turn`` to completion.
+           inject into: refused; the runner replays it as its continuation turn.
+        3. The harness is shutting down: refused.
+        4. Otherwise a :class:`TurnContext` is registered, for the caller to run
+           with :meth:`turn_events`.
 
-        :param request: The decoded request body.
-        :returns: Either a :class:`StreamingResponse` for the new
-            turn or a 204 :class:`Response` for an in-band
-            injection.
-        :raises OmnigentError: 409 for a steer with no live turn; 503 on
-            shutdown.
+        :param response_id: The turn's id, when the caller has chosen one.
+        :returns: The new turn's context, or ``None`` for an injection.
+        :raises OmnigentError: The turn is refused.
         """
         if (
             request.previous_response_id is not None
@@ -1557,7 +1582,7 @@ class HarnessApp:
         ):
             ctx = self._in_flight[request.previous_response_id]
             ctx._push_injection(request)
-            return Response(status_code=status.HTTP_204_NO_CONTENT)
+            return None
 
         async with self._lock:
             # Sessions-native steering: no previous_response_id on
@@ -1571,7 +1596,7 @@ class HarnessApp:
                 and not self._active_turn_ctx.cancelled.is_set()
             ):
                 self._active_turn_ctx._push_injection(request)
-                return Response(status_code=status.HTTP_204_NO_CONTENT)
+                return None
 
             if request.injection_id is not None:
                 # The steered turn already ended or was interrupted. The runner
@@ -1588,53 +1613,56 @@ class HarnessApp:
                     code=ErrorCode.CONFLICT,
                 )
 
-            model = request.model
-            if model is None:
+            if request.model is None:
                 raise OmnigentError(
                     "model is required when starting a new turn",
                     code=ErrorCode.INVALID_INPUT,
                 )
 
-            response_id = f"resp_{uuid.uuid4().hex[:24]}"
-            event_queue: asyncio.Queue[HarnessStreamEvent | None] = asyncio.Queue()
-            cancelled = asyncio.Event()
+            response_id = response_id or f"resp_{uuid.uuid4().hex[:24]}"
             ctx = TurnContext(
                 response_id=response_id,
-                event_queue=event_queue,
-                cancelled=cancelled,
+                event_queue=asyncio.Queue(),
+                cancelled=asyncio.Event(),
                 session_id=session_id,
                 factory_role_automation=factory_role_automation,
             )
             self._in_flight[response_id] = ctx
             self._active_turn_ctx = ctx
-
-        return StreamingResponse(
-            self._stream_turn(request, ctx, model),
-            media_type="text/event-stream",
-        )
+        return ctx
 
     async def _stream_turn(
         self, request: CreateResponseRequest, ctx: TurnContext, model: str
     ) -> AsyncIterator[bytes]:
+        """Yield :meth:`turn_events` as SSE frames."""
+        events = self.turn_events(request, ctx, model)
+        async with contextlib.aclosing(events):
+            async for event in events:
+                yield _format_sse_event(event)
+
+    async def turn_events(
+        self, request: CreateResponseRequest, ctx: TurnContext, model: str
+    ) -> AsyncGenerator[HarnessStreamEvent]:
         """
-        Drive ``run_turn`` and yield SSE-formatted events.
+        Drive ``run_turn`` and yield the turn's events.
 
         Three phases:
 
         1. Emit the initial response.created + response.in_progress
-           frames carrying the freshly-allocated response_id.
+           events carrying the turn's response_id.
         2. Spawn ``run_turn`` + heartbeat as concurrent tasks;
            consume the event queue, assigning monotonic sequence
-           numbers, and yield each event as an SSE frame.
+           numbers, and yield each event.
         3. On run_turn termination (sentinel from
            ``_guarded_run_turn``), emit the terminal event
            (completed / failed / cancelled) and tear down both
            tasks + the in-flight registry entry.
 
+        Closing the generator early cancels the turn.
+
         :param request: The request body to pass to ``run_turn``.
         :param ctx: The per-turn :class:`TurnContext`.
-        :yields: SSE-formatted ``bytes`` ready to ship over the
-            HTTP response.
+        :param model: The agent name reported on the turn's response.
         """
         sequence = 0
         run_task: asyncio.Task[None] | None = None
@@ -1643,7 +1671,7 @@ class HarnessApp:
             for initial_event in self._initial_envelope_events(
                 ctx, model=model, start_seq=sequence
             ):
-                yield _format_sse_event(initial_event)
+                yield initial_event
                 sequence += 1
 
             run_task = asyncio.create_task(
@@ -1683,7 +1711,7 @@ class HarnessApp:
                 else:
                     last_event_seq = sequence
                 sequence += 1
-                yield _format_sse_event(event)
+                yield event
             terminal = await self._build_terminal_event(
                 ctx, model=model, run_task=run_task, sequence=sequence
             )
@@ -1694,7 +1722,7 @@ class HarnessApp:
             async with self._lock:
                 if self._active_turn_ctx is ctx:
                     self._active_turn_ctx = None
-            yield _format_sse_event(terminal)
+            yield terminal
         finally:
             await self._teardown_turn(ctx, run_task, heartbeat_task)
             if run_task is not None:

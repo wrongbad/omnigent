@@ -61,12 +61,12 @@ from typing import Any
 
 import tomlkit
 
+from omnigent.acp.permissions import _canonicalize_tool_args
 from omnigent.harnesses.kimi_native.credentials import resolve_user_kimi_home
 from omnigent.inner import _proc
 from omnigent.inner.acp_executor import (
     AcpAgentConfig,
     AcpExecutor,
-    _canonicalize_tool_args,
     _resolve_policy_cwd,
 )
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough

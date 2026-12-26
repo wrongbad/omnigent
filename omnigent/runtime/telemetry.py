@@ -348,6 +348,36 @@ def session_scope(session_id: str | None) -> Iterator[None]:
         _session_id_var.reset(token)
 
 
+def trace_context_headers() -> dict[str, str]:
+    """The current span as W3C ``traceparent`` / ``tracestate`` / ``baggage``, if any."""
+    carrier: dict[str, str] = {}
+    if telemetry_enabled():
+        from opentelemetry import propagate
+
+        propagate.inject(carrier)
+    return carrier
+
+
+@contextmanager
+def remote_trace_context(carrier: object) -> Iterator[None]:
+    """Continue the trace that a peer sent as :func:`trace_context_headers`.
+
+    :param carrier: A mapping that may hold the W3C keys, such as an ACP ``_meta``.
+    """
+    if not isinstance(carrier, dict) or not telemetry_enabled():
+        yield
+        return
+    from opentelemetry import context, propagate
+
+    keys = ("traceparent", "tracestate", "baggage")
+    known = {key: carrier[key] for key in keys if key in carrier}
+    token = context.attach(propagate.extract(known))
+    try:
+        yield
+    finally:
+        context.detach(token)
+
+
 def set_active_skill(skill_name: str) -> contextvars.Token[str | None]:
     """
     Bind *skill_name* as the active skill; spans started until reset carry

@@ -24,6 +24,7 @@ from typing import Any
 
 from fastapi import Response
 
+from omnigent.acp.permissions import permission_card
 from omnigent.debug_logging import phase_scope
 from omnigent.errors import ElicitationDeclinedError, ErrorPhase
 from omnigent.harnesses.codex_native.shell_input import native_shell_authorization
@@ -1082,30 +1083,13 @@ class ExecutorAdapter(HarnessApp):
         Approve/Reject; with *ask_user_question* it renders that question form;
         without either, the usual binary card.
         """
-        # Build a concise preview: truncate long args so the UI widget
-        # stays readable. 300 chars matches AP's policy-engine preview.
-        try:
-            preview = json.dumps(tool_input, ensure_ascii=False)
-        except (TypeError, ValueError):
-            preview = repr(tool_input)
-        preview = preview[:300]
-
-        label = self._harness_label
-        # Extra field, stamped only when present so other cards serialize unchanged.
-        extras: dict[str, Any] = (
-            {"ask_user_question": ask_user_question, "tool_name": tool_name}
-            if ask_user_question
-            else {}
-        )
-        return ElicitationRequestParams(
-            mode="form",
-            message=f"{label} wants to use **{tool_name}**",
-            requestedSchema=requested_schema,
-            url=None,
+        return permission_card(
+            self._harness_label,
+            tool_name,
+            tool_input,
+            requested_schema=requested_schema,
+            ask_user_question=ask_user_question,
             phase=phase,
-            policy_name=f"{label.lower()}_sdk_permission",
-            content_preview=f"{tool_name}({preview})",
-            **extras,
         )
 
     async def _stable_elicitation_choice_handler(

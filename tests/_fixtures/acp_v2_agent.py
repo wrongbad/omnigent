@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import threading
 from typing import Any
@@ -57,6 +58,34 @@ def ask(method: str, params: dict[str, Any]) -> dict[str, Any]:
     return answer.get("result") or answer["error"]
 
 
+def call_mcp(server: dict[str, Any], method: str, params: dict[str, Any]) -> dict[str, Any]:
+    """One request to a stdio MCP server, in a process of its own."""
+    env = {**os.environ, **{entry["name"]: entry["value"] for entry in server["env"]}}
+    info = {"name": "stand-in", "version": "0"}
+    hello = {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": info}
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": hello},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": method, "params": params},
+    ]
+    with subprocess.Popen(
+        [server["command"], *server["args"]],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as process:
+        assert process.stdin is not None and process.stdout is not None
+        process.stdin.write("".join(json.dumps(message) + "\n" for message in messages))
+        process.stdin.flush()
+        for line in process.stdout:
+            answer = json.loads(line)
+            if answer.get("id") == 2:
+                process.kill()
+                return answer["result"]
+    raise RuntimeError("the MCP server gave no answer")
+
+
 def model_option(value: str) -> list[dict[str, Any]]:
     return [
         {
@@ -80,7 +109,7 @@ def initialize(params: dict[str, Any]) -> dict[str, Any]:
         meta = {"ai.omnigent/harness": {"version": 1}, "ai.omnigent/launcher": launcher}
     return {
         "protocolVersion": 2,
-        "capabilities": {"session": {"prompt": {}}, "_meta": meta},
+        "capabilities": {"session": {"prompt": {}, "mcp": {"stdio": {}}}, "_meta": meta},
         "info": {"name": "stand-in", "version": "0"},
         "authMethods": [],
     }
@@ -90,6 +119,7 @@ class Agent:
     def __init__(self) -> None:
         self.model = "small"
         self.offer: dict[str, Any] = {}
+        self.mcp_servers: list[dict[str, Any]] = []
 
     def prompt(self, text: str) -> None:
         update("state_update", state="running", background=[])
@@ -140,6 +170,18 @@ class Agent:
         say(json.dumps(ask("_ai.omnigent/tool/call", params)))
         idle()
 
+    def do_tool(self, _text: str) -> None:
+        """Call the first tool of the first MCP server, as reported to the client."""
+        [server] = self.mcp_servers
+        names = call_mcp(server, "tools/list", {})["tools"]
+        name = names[0]["name"]
+        call = {"toolCallId": "m1", "name": f"mcp__{server['name']}__{name}", "title": "Tool"}
+        update("tool_call_update", **call, status="in_progress")
+        result = call_mcp(server, "tools/call", {"name": name, "arguments": {"a": 1}})
+        update("tool_call_update", toolCallId="m1", status="completed", rawOutput=result)
+        say(json.dumps({"tools": [tool["name"] for tool in names], "result": result}))
+        idle()
+
     def do_background(self, _text: str) -> None:
         """Finish, and report again later without being asked."""
         update(
@@ -169,6 +211,7 @@ class Agent:
             result = initialize(params)
         elif method == "session/new":
             result = {"sessionId": SESSION}
+            self.mcp_servers = params.get("mcpServers", [])
             if not V1:
                 result["configOptions"] = model_option(self.model)
         elif method == "session/set_config_option":

@@ -7,8 +7,11 @@ ones as text when its session is new.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Sequence
 from typing import Any, TypeAlias
+
+_logger = logging.getLogger(__name__)
 
 JsonObject: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 
@@ -146,3 +149,55 @@ def select_option_values(options: object) -> list[tuple[str, str]]:
         if isinstance(value, str) and value:
             pairs.append((value, name if isinstance(name, str) and name else value))
     return pairs
+
+
+def flat_tool_schemas(
+    schemas: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Flatten Chat-Completions ``{"type":"function","function":{...}}`` to inner flat shape.
+
+    Idempotent: schemas with ``"name"`` at top level pass through unchanged.
+    """
+    flat: list[dict[str, Any]] = []
+    for schema in schemas:
+        # Flat-form: validate ``name`` is non-empty even on the
+        # pass-through branch. The inner SDK's
+        # ``_build_mcp_tools`` reads ``schema.get("name")``
+        # directly; an entry like ``{"name": ""}`` would slip
+        # through and produce the "Tool name cannot be empty"
+        # warning + render a phantom MCP tool the LLM can't
+        # call. Drop those with the same warning the chat-
+        # completions branch uses.
+        if "name" in schema:
+            name = schema.get("name")
+            if not isinstance(name, str) or not name:
+                _logger.warning(
+                    "skipping flat-form tool schema with empty name: %r",
+                    schema,
+                )
+                continue
+            flat.append(schema)
+            continue
+        function = schema.get("function") or {}
+        name = function.get("name")
+        if not isinstance(name, str) or not name:
+            _logger.warning("skipping tool schema with no name: %r", schema)
+            continue
+        translated: dict[str, Any] = {"name": name}
+        description = function.get("description")
+        if isinstance(description, str):
+            translated["description"] = description
+        parameters = function.get("parameters")
+        if isinstance(parameters, dict):
+            translated["parameters"] = parameters
+        flat.append(translated)
+    return flat
+
+
+def tool_result_object(output: str) -> dict[str, Any]:
+    """A tool's output as the object MCP wants: its own, or ``{"result": output}``."""
+    try:
+        parsed = json.loads(output)
+    except (json.JSONDecodeError, TypeError):
+        return {"result": output}
+    return parsed if isinstance(parsed, dict) else {"result": parsed}

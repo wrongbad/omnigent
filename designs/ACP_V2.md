@@ -102,6 +102,11 @@ Next:
 
 1. Goose, Qwen and Kimi each keep their own v1 client. Fold them into `AcpExecutor`.
 
+Omnigent's own tools reach a v2 agent as an MCP server in `session/new`, if it takes stdio
+servers and its row leaves `omnigent_mcp` on. The runner hosts the server and runs each
+call as it does for any harness, so policy and history see it. The list of tools is fixed
+when the session starts, as over v1.
+
 What an agent does between turns:
 
 - Updates without a turn are kept (500 at most) and shown at the start of the next one.
@@ -113,8 +118,6 @@ What an agent does between turns:
 
 Known gaps of v2 agents behind the relay:
 
-- No Omnigent tools. The v1 shim lends them through an MCP server in the harness process;
-  the relay would have to host the same server and route its calls to the runner.
 - An agent that needs `auth/login` fails with its own error; log in with its CLI.
 - Omnigent's instructions go before the first message, also where the agent advertises
   `session.systemPrompt`.

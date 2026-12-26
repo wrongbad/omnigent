@@ -195,6 +195,41 @@ async def test_a_command_that_does_not_start_fails_the_turn(
     assert "/does/not/exist" in failed["response"]["error"]["message"]
 
 
+@pytest.mark.parametrize("claims", [(), ("--claim-extension",)])
+async def test_omnigents_tools_are_lent_as_an_mcp_server(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, claims: tuple[str, ...]
+) -> None:
+    """The runner runs the call, so its policy and its record of the call apply."""
+    configure(monkeypatch, tmp_path, *claims)
+    tool = {"name": "sys_example", "parameters": {"type": "object", "properties": {}}}
+
+    async def run_tool(event: dict[str, Any]) -> None:
+        if event["type"] == "response.output_item.done":
+            item = event["item"]
+            calls.append((item["type"], item.get("name"), item.get("status")))
+            if item.get("status") == "action_required":
+                assert json.loads(item["arguments"]) == {"a": 1}
+                output = {"call_id": item["call_id"], "output": '{"answer": 42}'}
+                await http.post(EVENTS, json={"type": "tool_result", **output})
+
+    calls: list[tuple[str, Any, Any]] = []
+    async with runner() as http:
+        said = json.loads(await ask(http, "tool", run_tool, tools=[tool]))
+    assert said["tools"] == ["sys_example"]
+    assert "42" in json.dumps(said["result"])
+    # Shown once: the agent's own report of the same call is left out.
+    assert calls == [("function_call", "sys_example", "action_required")]
+
+
+async def test_an_agent_that_does_without_gets_no_tools(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    configure(monkeypatch, tmp_path, OMNIGENT_MCP="0")
+    async with runner() as http:
+        with pytest.raises(httpx.RemoteProtocolError):  # it finds no server to ask
+            await play(http, message("tool", tools=[{"name": "sys_example"}]))
+
+
 async def test_through_a_real_harness_process(tmp_path: Path) -> None:
     """The process manager needs nothing said about the agent but its environment."""
     env = {

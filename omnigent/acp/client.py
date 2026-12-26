@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
 from pydantic import ValidationError
@@ -25,6 +26,7 @@ from omnigent.acp.connection import (
     JsonRpcError,
     method_not_found,
 )
+from omnigent.acp.content import tool_result_object
 from omnigent.acp.plain import PlainAgent
 from omnigent.acp.turns import Transcript, Turn, error_detail
 from omnigent.server.schemas import (
@@ -83,6 +85,7 @@ class AcpClient:
         self.on_agent_turn = on_agent_turn
         self._lock = asyncio.Lock()
         self._conn: JsonRpcConnection | None = None
+        self._active: JsonRpcConnection | None = None  # the one the session is active on
         self._extended = False
         self._session_id: str | None = None
         self._transcript = Transcript("")
@@ -99,36 +102,54 @@ class AcpClient:
         self._pending_tools: dict[str, asyncio.Future[str]] = {}
         self._pending_verdicts: dict[str, asyncio.Future[JsonObject]] = {}
         self._pending_answers: dict[str, asyncio.Future[ElicitationResult]] = {}
+        self._lent_calls: set[str] = set()
         self._questions: dict[str, Turn] = {}  # shown to the user, and not yet settled
         self._tasks: set[asyncio.Task[Any]] = set()
 
     # ── Connection ─────────────────────────────────────────────────
 
-    async def ready(self) -> JsonRpcConnection:
-        """The connection, with its session active; opened on first use."""
+    async def connect(self) -> JsonRpcConnection:
+        """The connection, initialized; opened on first use."""
         async with self._lock:
-            if self._conn is not None and not self._conn.closed:
-                return self._conn
-            reader, writer = await self._connect()
-            conn = JsonRpcConnection(
-                reader,
-                writer,
-                on_request=self._on_request,
-                on_notification=self._on_notification,
-                name=f"harness {self.conversation_id}",
-            )
-            conn.start()
-            try:
+            return await self._connected()
+
+    async def ready(self, tools: Sequence[JsonObject] = ()) -> JsonRpcConnection:
+        """The connection, with its session active.
+
+        :param tools: Schemas of the runner's tools, for an agent that can only learn of
+            them when its session starts.
+        """
+        async with self._lock:
+            conn = await self._connected()
+            if self._active is not conn:
                 async with asyncio.timeout(_HANDSHAKE_TIMEOUT_S):
-                    await self._handshake(conn)
-            except BaseException:
-                await conn.close()
-                raise
-            self._conn = conn
-            self._watch(conn)
+                    await self._open_session(conn, tools)
+                self._active = conn
             return conn
 
-    async def _handshake(self, conn: JsonRpcConnection) -> None:
+    async def _connected(self) -> JsonRpcConnection:
+        if self._conn is not None and not self._conn.closed:
+            return self._conn
+        reader, writer = await self._connect()
+        conn = JsonRpcConnection(
+            reader,
+            writer,
+            on_request=self._on_request,
+            on_notification=self._on_notification,
+            name=f"harness {self.conversation_id}",
+        )
+        conn.start()
+        try:
+            async with asyncio.timeout(_HANDSHAKE_TIMEOUT_S):
+                await self._initialize(conn)
+        except BaseException:
+            await conn.close()
+            raise
+        self._conn = conn
+        self._watch(conn)
+        return conn
+
+    async def _initialize(self, conn: JsonRpcConnection) -> None:
         token = {"_meta": {ext.META_AUTH_TOKEN: self._auth_token}} if self._auth_token else {}
         answer = await conn.request(
             acp.INITIALIZE,
@@ -153,7 +174,10 @@ class AcpClient:
         self._extended = ext.advertised(capabilities)
         self.plain.capabilities = capabilities
         self.plain.configure(acp.meta_value(capabilities, ext.META_LAUNCHER))
-        setup: JsonObject = {"cwd": self.plain.cwd or os.getcwd(), "mcpServers": []}
+
+    async def _open_session(self, conn: JsonRpcConnection, tools: Sequence[JsonObject]) -> None:
+        servers = [] if self._extended else self.plain.mcp_servers(tools, self._run_lent_tool)
+        setup: JsonObject = {"cwd": self.plain.cwd or os.getcwd(), "mcpServers": servers}
         if self._session_id is not None:
             resume = {"sessionId": self._session_id, **setup}
             try:
@@ -199,6 +223,7 @@ class AcpClient:
         conn = self._conn
         if conn is not None:
             await conn.close()
+        self.plain.close()
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()
@@ -221,7 +246,7 @@ class AcpClient:
         :raises JsonRpcError: The agent refused the message.
         :raises ConnectionClosed: The agent is gone.
         """
-        conn = await self.ready()
+        conn = await self.ready(body.get("tools") or ())
         claimed = self.claim_turn()
         if claimed is not None:
             # The agent is at work already: the message joins that work.
@@ -408,7 +433,7 @@ class AcpClient:
                 turn.cancelled = turn.finished
             return outcome
         conn.notify(acp.SESSION_CANCEL, {"sessionId": self._session_id})
-        for futures in (self._pending_verdicts, self._pending_answers):
+        for futures in (self._pending_verdicts, self._pending_answers, self._pending_tools):
             for future in futures.values():
                 future.cancel()
         return "interrupted"
@@ -436,9 +461,10 @@ class AcpClient:
 
     async def mcp(self, method: str, name: str | None = None) -> JsonObject | None:
         """The harness's own MCP connections, or ``None`` if it cannot report them."""
-        conn = await self.ready()
+        await self.connect()
         if not self._extended:
             return None
+        conn = await self.ready()
         params: JsonObject = {"sessionId": self._session_id}
         if name is not None:
             params["name"] = name
@@ -486,6 +512,10 @@ class AcpClient:
             return
         if own and kind == "tool_call_update" and not self._extended:
             self.plain.note_tool(update)
+            if self.plain.is_lent_tool(update):
+                self._lent_calls.add(str(update.get("toolCallId")))
+        if own and update.get("toolCallId") in self._lent_calls:
+            return  # shown as the runner runs it
         turn = self._foreground
         response_id = turn.response_id if turn is not None else "between-turns"
         for event in self._transcript.read(session_id, update, response_id):
@@ -601,6 +631,22 @@ class AcpClient:
             lambda: turn.emit(self._transcript.dispatched(params, turn.response_id)),
         )
         return {"output": output}
+
+    async def _run_lent_tool(self, name: str, arguments: JsonObject) -> JsonObject:
+        """Run a tool that a plain agent called through the MCP server it was lent."""
+        turn = self._foreground
+        call = {
+            "toolCallId": f"call_{uuid.uuid4().hex[:12]}",
+            "name": name,
+            "arguments": json.dumps(arguments),
+            "agent": turn.model if turn is not None else None,
+        }
+        try:
+            return tool_result_object((await self._run_tool(call))["output"])
+        except JsonRpcError as exc:
+            return {"error": exc.message}
+        except asyncio.CancelledError:
+            return {"error": "the turn was interrupted"}
 
     async def evaluate_policy(
         self, phase: str, data: JsonObject, evaluation_id: str

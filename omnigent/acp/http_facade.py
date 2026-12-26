@@ -71,7 +71,7 @@ class AcpHarnessTransport(httpx.AsyncBaseTransport):
     async def _route(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == "/health":
-            await self.acp.ready()
+            await self.acp.connect()
             return _reply(200, {"status": "ok"})
         match = _SESSION_PATH.match(path)
         if match is None:

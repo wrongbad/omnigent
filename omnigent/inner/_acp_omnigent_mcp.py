@@ -27,6 +27,7 @@ import contextlib
 import logging
 import os
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -71,6 +72,28 @@ def _to_acp_mcp_servers(config: _JsonObject) -> list[_JsonObject]:
             }
         )
     return out
+
+
+def bridge_tool_names(
+    servers: Sequence[_JsonObject], tools: Sequence[_JsonObject]
+) -> dict[str, str]:
+    """How an agent may name each bridged tool, and the tool that it means.
+
+    Agents name a bridged tool one of several ways: every shape seen so far is here, plus
+    the bare name for agents that report it unprefixed. No servers means no names, so with
+    Omnigent MCP disabled every call is the agent's own.
+    """
+    server_names = {str(server.get("name", "")) for server in servers} - {""}
+    aliases: dict[str, set[str]] = {}
+    for spec in tools if server_names else ():
+        tool = spec.get("name")
+        if not isinstance(tool, str) or not tool:
+            continue
+        aliases.setdefault(tool, set()).add(tool)
+        for server in server_names:
+            for alias in (f"mcp_{server}_{tool}", f"mcp__{server}__{tool}", f"{server}__{tool}"):
+                aliases.setdefault(alias, set()).add(tool)
+    return {alias: next(iter(names)) for alias, names in aliases.items() if len(names) == 1}
 
 
 class OmnigentAcpMcp:

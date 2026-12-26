@@ -66,7 +66,7 @@ from omnigent.acp.permissions import PermissionGate
 from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
-from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
+from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp, bridge_tool_names
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
 from omnigent.inner.acp_subagents import SubAgentActivity, SubAgentStart, read_subagent_events
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
@@ -627,6 +627,7 @@ class AcpExecutor(PermissionGate, Executor):
             "cwd": str(Path(self._cwd or os.getcwd()).resolve(strict=False)),
             "permissionMode": config.permission_mode,
             "injectInstructions": config.inject_system_prompt,
+            "omnigentMcp": config.omnigent_mcp,
             "idleTimeoutS": _PROMPT_TIMEOUT_SECONDS,
             "model": config.model,
             "defaultModel": config.default_model,
@@ -1009,28 +1010,7 @@ class AcpExecutor(PermissionGate, Executor):
                 loop=asyncio.get_event_loop(),
                 enabled=True,
             )
-        servers = {str(s.get("name", "")) for s in mcp_servers if isinstance(s, dict)}
-        servers.discard("")
-        tools = {
-            name
-            for name in (spec.get("name") for spec in (self._omnigent_tools or []))
-            if isinstance(name, str) and name
-        }
-        # Agents name a bridged tool one of several ways; accept every shape we have
-        # seen, plus the bare name for agents that report it unprefixed.
-        aliases: dict[str, set[str]] = {}
-        for tool in tools if servers else ():
-            aliases.setdefault(tool, set()).add(tool)
-            for server in servers:
-                for alias in (
-                    f"mcp_{server}_{tool}",
-                    f"mcp__{server}__{tool}",
-                    f"{server}__{tool}",
-                ):
-                    aliases.setdefault(alias, set()).add(tool)
-        self._bridge_tool_names = {
-            alias: next(iter(names)) for alias, names in aliases.items() if len(names) == 1
-        }
+        self._bridge_tool_names = bridge_tool_names(mcp_servers, self._omnigent_tools or [])
         self._bridge_tool_aliases = frozenset(self._bridge_tool_names)
         return mcp_servers
 

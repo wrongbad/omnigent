@@ -11,7 +11,7 @@ import asyncio
 import logging
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -19,12 +19,14 @@ from omnigent.acp import extension as ext
 from omnigent.acp import protocol as acp
 from omnigent.acp.connection import JsonObject, JsonRpcError
 from omnigent.acp.content import (
+    flat_tool_schemas,
     history_prefix,
     image_blocks,
     select_option_values,
     text_from_blocks,
 )
 from omnigent.acp.permissions import PermissionGate, permission_card
+from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp, bridge_tool_names
 
 if TYPE_CHECKING:
     from omnigent.acp.client import AcpClient
@@ -76,6 +78,8 @@ class PlainAgent(PermissionGate):
         self._permission_mode = permission_mode
         self._permission_cwd = cwd or "."
         self._init_permission_state()
+        self._lend_tools = False
+        self._mcp = OmnigentAcpMcp(label=name)
 
     def configure(self, launcher: object) -> None:
         """Take over how the user configured the agent, as its launcher reports it.
@@ -91,6 +95,7 @@ class PlainAgent(PermissionGate):
         if launcher.get("permissionMode") == "bypassPermissions":
             self._permission_mode = "bypassPermissions"
         self._inject_instructions = launcher.get("injectInstructions") is not False
+        self._lend_tools = launcher.get("omnigentMcp") is True
         idle = launcher.get("idleTimeoutS")
         if isinstance(idle, (int, float)) and not isinstance(idle, bool):
             self._idle_timeout_s = idle
@@ -104,6 +109,33 @@ class PlainAgent(PermissionGate):
     def forget(self) -> None:
         """A new session replaces the old one: the next prompt brings the history."""
         self._fresh = True
+
+    # ── Omnigent's tools ───────────────────────────────────────────
+
+    def mcp_servers(
+        self, schemas: Sequence[JsonObject], run: Callable[[str, JsonObject], Awaitable[object]]
+    ) -> list[JsonObject]:
+        """An MCP server that lends the agent the runner's tools, if it can have them.
+
+        :param run: Runs a tool, given its name and arguments.
+        """
+        session = self.capabilities.get("session")
+        transports = session.get("mcp") if isinstance(session, dict) else None
+        if not self._lend_tools or not isinstance(transports, dict) or "stdio" not in transports:
+            return []
+        tools = flat_tool_schemas(list(schemas))
+        servers = self._mcp.session_new_servers(
+            tools=tools, tool_executor=run, loop=asyncio.get_running_loop()
+        )
+        self._bridge_tool_names = bridge_tool_names(servers, tools)
+        return [{"type": "stdio", **server} for server in servers]
+
+    def is_lent_tool(self, update: JsonObject) -> bool:
+        """Whether a tool call is one of Omnigent's, which the runner shows by itself."""
+        return any(update.get(key) in self._bridge_tool_names for key in ("name", "title"))
+
+    def close(self) -> None:
+        self._mcp.close()
 
     # ── Prompts ────────────────────────────────────────────────────
 

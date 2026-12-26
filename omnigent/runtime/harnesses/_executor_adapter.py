@@ -22,6 +22,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any
 
+from omnigent.acp.content import flat_tool_schemas, tool_result_object
 from omnigent.acp.permissions import permission_card
 from omnigent.debug_logging import phase_scope
 from omnigent.errors import ElicitationDeclinedError, ErrorPhase
@@ -308,7 +309,7 @@ class ExecutorAdapter(HarnessApp):
             extra=extra,
             factory_role_automation=ctx.factory_role_automation,
         )
-        tools = _normalize_tool_schemas(request.tools or [])
+        tools = flat_tool_schemas(request.tools or [])
         system_prompt = request.instructions or ""
         # Install stable bridges once on first use — the SDK closure-captures them from the first
         # turn; per-turn rebinding would leave later tool calls dispatching into a dead ctx.
@@ -1748,49 +1749,6 @@ def classify_inner_exception(exception: BaseException) -> str | None:
     return None
 
 
-def _normalize_tool_schemas(
-    schemas: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Flatten Chat-Completions ``{"type":"function","function":{...}}`` to inner flat shape.
-
-    Idempotent: schemas with ``"name"`` at top level pass through unchanged.
-    """
-    flat: list[dict[str, Any]] = []
-    for schema in schemas:
-        # Flat-form: validate ``name`` is non-empty even on the
-        # pass-through branch. The inner SDK's
-        # ``_build_mcp_tools`` reads ``schema.get("name")``
-        # directly; an entry like ``{"name": ""}`` would slip
-        # through and produce the "Tool name cannot be empty"
-        # warning + render a phantom MCP tool the LLM can't
-        # call. Drop those with the same warning the chat-
-        # completions branch uses.
-        if "name" in schema:
-            name = schema.get("name")
-            if not isinstance(name, str) or not name:
-                _logger.warning(
-                    "skipping flat-form tool schema with empty name: %r",
-                    schema,
-                )
-                continue
-            flat.append(schema)
-            continue
-        function = schema.get("function") or {}
-        name = function.get("name")
-        if not isinstance(name, str) or not name:
-            _logger.warning("skipping tool schema with no name: %r", schema)
-            continue
-        translated: dict[str, Any] = {"name": name}
-        description = function.get("description")
-        if isinstance(description, str):
-            translated["description"] = description
-        parameters = function.get("parameters")
-        if isinstance(parameters, dict):
-            translated["parameters"] = parameters
-        flat.append(translated)
-    return flat
-
-
 async def _bridge_one_dispatch(
     ctx: TurnContext,
     agent: str,
@@ -1817,14 +1775,7 @@ async def _bridge_one_dispatch(
     except Exception as exc:
         _logger.exception("dispatch_tool failed for %s", tool_name)
         return {"error": str(exc)}
-    # Parse as JSON if possible; fall back to ``{"result": output}`` for non-JSON payloads.
-    try:
-        parsed = json.loads(output)
-    except (json.JSONDecodeError, TypeError):
-        return {"result": output}
-    if isinstance(parsed, dict):
-        return parsed
-    return {"result": parsed}
+    return tool_result_object(output)
 
 
 def _extract_last_user_message(

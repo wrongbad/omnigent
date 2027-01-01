@@ -18,6 +18,7 @@ from omnigent.inner.executor import (
     CONVERSATION_ID_EXTRA_KEY,
     ExecutorConfig,
     ExecutorError,
+    ModelOptionsReported,
     SessionActivity,
     TextChunk,
     ToolCallComplete,
@@ -38,6 +39,7 @@ class ScriptedAgent:
             "protocolVersion": 2,
             "capabilities": {"session": capabilities},
         }
+        self.session_result: dict[str, Any] = {}
         self.sent: list[dict[str, Any]] = []
         self.executor = AcpV2Executor(AcpAgentConfig(command="agent", protocol_version=2))
         self.executor._start_process = self._start  # type: ignore[method-assign]
@@ -52,7 +54,7 @@ class ScriptedAgent:
         if message.get("method") == "initialize":
             self.reply(message, self.initialize_result)
         elif message.get("method") == "session/new":
-            self.reply(message, {"sessionId": SESSION})
+            self.reply(message, {"sessionId": SESSION, **self.session_result})
 
     def reply(self, request: dict[str, Any], result: dict[str, Any]) -> None:
         self.executor._pending.pop(request["id"]).set_result({"result": result})
@@ -613,3 +615,35 @@ async def test_individual_cancel_tracks_current_capabilities(
     apply(**({"status": "completed"} if kind == "tool_call" else {"exitStatus": {"exitCode": 0}}))
     assert not await agent.executor.cancel_task(new_handle)
     assert not any(message.get("method") == "session/cancel" for message in agent.sent)
+
+
+async def test_models_are_offered_before_the_first_prompt_is_answered(
+    agent: ScriptedAgent,
+) -> None:
+    """A first turn that fails for its model still leaves one to pick."""
+    models = [{"value": "a/one", "name": "One"}, {"value": "b/two", "name": "Two"}]
+    option = {"configId": "model", "category": "model", "type": "select", "options": models}
+    agent.session_result = {"configOptions": [{**option, "currentValue": "a/one"}]}
+    turn = Turn(agent)
+    prompt = await agent.prompt()
+    [reported] = [event for event in turn.events if isinstance(event, ModelOptionsReported)]
+    assert [(row["id"], row["isDefault"]) for row in reported.models] == [
+        ("a/one", True),
+        ("b/two", False),
+    ]
+    agent.reject(prompt, -32000)
+    assert isinstance((await turn.finish())[-1], ExecutorError)
+
+
+async def test_model_reported_after_the_session_started_is_the_default(
+    agent: ScriptedAgent,
+) -> None:
+    """Signing in late must not leave the picker without a default to return to."""
+    turn = Turn(agent)
+    prompt = await agent.prompt()
+    models = [{"value": "a/one", "name": "One"}]
+    option = {"configId": "model", "type": "select", "currentValue": "a/one", "options": models}
+    agent.update("config_option_update", configOptions=[option])
+    agent.reject(prompt, -32000)
+    [reported] = [e for e in await turn.finish() if isinstance(e, ModelOptionsReported)]
+    assert reported.models == [{"id": "a/one", "displayName": "One", "isDefault": True}]

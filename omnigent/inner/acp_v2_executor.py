@@ -537,7 +537,9 @@ class AcpV2Executor(AcpExecutor):
             if isinstance(used, int):
                 self._context_used = used
         elif kind == "config_option_update":
-            self._note_config_options(update.get("configOptions"))
+            current = self._note_config_options(update.get("configOptions"))
+            # An agent that had no model yet reports its starting one late.
+            self._initial_model = self._initial_model or current
 
     def _apply_plan(self, update: _AcpJsonObject) -> None:
         removing = update["sessionUpdate"] == "plan_removed"
@@ -877,6 +879,9 @@ class AcpV2Executor(AcpExecutor):
             yield self._activity()
             if self._controls:
                 yield self._task_controls()
+            # Offered from the start, so a failed or long first turn can still be repicked.
+            if self._advertised_models is not None:
+                yield ModelOptionsReported(models=self._model_options())
             if messages:
                 blocks = self._build_prompt_blocks(
                     messages, "" if self._sends_system_prompt_natively() else system_prompt

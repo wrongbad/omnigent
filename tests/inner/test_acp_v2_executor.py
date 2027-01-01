@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -14,6 +15,8 @@ from omnigent.inner import acp_v2_executor
 from omnigent.inner.acp_executor import AcpAgentConfig
 from omnigent.inner.acp_v2_executor import AcpV2Executor
 from omnigent.inner.executor import (
+    CONVERSATION_ID_EXTRA_KEY,
+    ExecutorConfig,
     ExecutorError,
     SessionActivity,
     TextChunk,
@@ -462,3 +465,62 @@ def test_config_options_use_v2_field_names() -> None:
     assert executor._note_config_options(options) == "small"
     assert executor._model_config_option_id == "m"
     assert executor._config_option_value("big") == {"type": "id", "value": "big"}
+
+
+@pytest.mark.parametrize("error", [None, -32002, -32603])
+async def test_restart_resumes_only_the_original_conversation(
+    agent: ScriptedAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: int | None
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    config = ExecutorConfig(extra={CONVERSATION_ID_EXTRA_KEY: "original"})
+    await agent.executor._ensure_initialized()
+    assert await agent.executor._open_session(config) == SESSION
+    other = ExecutorConfig(extra={CONVERSATION_ID_EXTRA_KEY: "other"})
+    assert agent.executor._session_path(other) != agent.executor._session_path(config)
+
+    restarted = ScriptedAgent()
+    messages: list[Any] = [
+        {"role": "assistant", "content": "previous"},
+        {"role": "user", "content": "next"},
+    ]
+
+    async def run() -> list[Any]:
+        return [
+            event async for event in restarted.executor.run_turn(messages, [], "system", config)
+        ]
+
+    task = asyncio.create_task(run())
+    try:
+        resume = await restarted.request("session/resume")
+        assert resume["params"] == {"sessionId": SESSION, "cwd": restarted.executor._cwd}
+        if error is None:
+            restarted.state("idle", background=[{"type": "tool_call", "toolCallId": "job"}])
+            restarted.reply(resume, {})
+        else:
+            restarted.reject(resume, error)
+        if error == -32603:
+            assert isinstance((await task)[-1], ExecutorError)
+            assert [m["method"] for m in restarted.sent] == ["initialize", "session/resume"]
+            return
+        prompt = await restarted.prompt()
+        text = prompt["params"]["prompt"][0]["text"]
+        if error is None:
+            assert text == "next"
+            assert not any(m["method"] == "session/new" for m in restarted.sent)
+        else:
+            assert "previous" in text and "next" in text
+            await restarted.request("session/new")
+        restarted.insert(prompt, "m2")
+        restarted.state("running")
+        restarted.state("idle", stopReason="end_turn")
+        events = await task
+        assert isinstance(events[-1], TurnComplete)
+        if error is None:
+            assert any(
+                isinstance(event, SessionActivity) and event.background_tasks for event in events
+            )
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        await restarted.executor._stop_pump()

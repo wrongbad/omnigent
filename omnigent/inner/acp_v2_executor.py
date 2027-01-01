@@ -19,23 +19,31 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import hashlib
+import json
 import logging
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
+from omnigent.install_ledger import atomic_write_json
 from omnigent.native.input_diagnostics import current_input_attributes
+from omnigent.process_logging import data_dir
 
 from .acp_executor import (
+    _ACP_RESOURCE_NOT_FOUND_CODE,
     _AGENT_METHOD_INITIALIZE,
     _AGENT_METHOD_SESSION_PROMPT,
     _AGENT_REQUEST_REQUEST_PERMISSION,
     _CLIENT_NOTIFICATION_SESSION_UPDATE,
     AcpExecutor,
     _AcpJsonObject,
+    _is_auth_required_error,
 )
 from .executor import (
+    CONVERSATION_ID_EXTRA_KEY,
     EnqueuedContent,
     ExecutorConfig,
     ExecutorError,
@@ -122,6 +130,8 @@ class AcpV2Executor(AcpExecutor):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:  # type: ignore[explicit-any]
         super().__init__(*args, **kwargs)
+        self._resume_id: str | None = None
+        self._resume_supported = False
         self._pump_task: asyncio.Task[None] | None = None
         self._request_tasks: dict[object, asyncio.Task[None]] = {}
         # Translated events in agent order, for the attached turn or session_activity.
@@ -231,6 +241,9 @@ class AcpV2Executor(AcpExecutor):
                 "ACP agent config to use v1."
             )
         session = (result.get("capabilities") or {}).get("session") or {}
+        self._resume_supported = isinstance(
+            (result.get("capabilities") or {}).get("session"), dict
+        )
         self._image_supported = (session.get("prompt") or {}).get("image") is not None
         self._mcp_supported = (session.get("mcp") or {}).get("stdio") is not None
         self._system_prompt_supported = session.get("systemPrompt") is not None
@@ -249,6 +262,69 @@ class AcpV2Executor(AcpExecutor):
         if "error" in response:
             raise RuntimeError(f"ACP auth/login failed: {response['error'].get('message')}")
         self._authenticated = True
+
+    def _session_path(self, config: ExecutorConfig | None) -> Path | None:
+        """Keep agent IDs local to one conversation, workspace and agent configuration."""
+        conversation = config.extra.get(CONVERSATION_ID_EXTRA_KEY) if config else None
+        if not isinstance(conversation, str) or not conversation:
+            return None
+        scope = json.dumps([conversation, str(self._cwd), self._config.name, self._config.command])
+        key = hashlib.sha256(scope.encode()).hexdigest()
+        return data_dir() / "acp-sessions" / f"{key}.json"
+
+    async def _open_session(self, config: ExecutorConfig | None) -> str:
+        if self._session_id is not None:
+            return self._session_id
+        if not self._resume_supported:
+            return await self._ensure_session()
+        path = self._session_path(config)
+        if path and not self._resume_id:
+            try:
+                record = json.loads(await asyncio.to_thread(path.read_text))
+            except FileNotFoundError:
+                pass
+            else:
+                if not isinstance(record, dict) or not isinstance(record.get("sessionId"), str):
+                    raise RuntimeError("Invalid saved ACP session")
+                self._resume_id = record["sessionId"]
+        if self._resume_id:
+            session_id = self._resume_id
+            params = self._session_new_params()
+            params.pop("systemPrompt", None)
+            params["sessionId"] = session_id
+            # Omnigent already has the transcript. Request only current state,
+            # filtering child notifications even before the response arrives.
+            self._session_id = session_id
+            try:
+                resp = await self._rpc("session/resume", params)
+                if (
+                    "error" in resp
+                    and not self._authenticated
+                    and _is_auth_required_error(resp["error"])
+                ):
+                    resp = await self._authenticate_and_retry_session_setup(
+                        resp, params, method="session/resume"
+                    )
+                if "error" not in resp:
+                    self._note_config_options((resp.get("result") or {}).get("configOptions"))
+                    self._initial_model = self._active_model
+                    self._system_prompt_sent = True
+                    return session_id
+                error = resp["error"]
+                if error.get("code") != _ACP_RESOURCE_NOT_FOUND_CODE:
+                    raise RuntimeError(f"ACP session/resume failed: {error.get('message', error)}")
+            except BaseException:
+                self._session_id = None
+                raise
+            # Only a definitively expired session justifies starting over.
+            self._session_id = self._resume_id = None
+        self._resume_id = await self._ensure_session()
+        if path:
+            try:
+                await asyncio.to_thread(atomic_write_json, path, {"sessionId": self._resume_id})
+            except OSError:
+                logger.warning("Could not persist ACP session ID", exc_info=True)
+        return self._resume_id
 
     def _session_new_params(self) -> _AcpJsonObject:
         params: _AcpJsonObject = {"cwd": self._cwd}
@@ -649,7 +725,7 @@ class AcpV2Executor(AcpExecutor):
             if gone:
                 await self._start_process()
             await self._ensure_initialized()
-            session_id = await self._ensure_session()
+            session_id = await self._open_session(config)
         except (HarnessSandboxPreparationError, HarnessSandboxValidationError):
             raise
         except Exception as exc:  # noqa: BLE001

@@ -1440,8 +1440,12 @@ class AcpExecutor(Executor):
             raise RuntimeError(f"ACP authenticate failed: {message}")
         self._authenticated = True
 
-    async def _authenticate_and_retry_session_new(
-        self, resp: _AcpJsonObject, params: _AcpJsonObject
+    async def _authenticate_and_retry_session_setup(
+        self,
+        resp: _AcpJsonObject,
+        params: _AcpJsonObject,
+        *,
+        method: str = _AGENT_METHOD_SESSION_NEW,
     ) -> _AcpJsonObject:
         """Authenticate with an advertised headless method and retry once.
 
@@ -1460,13 +1464,13 @@ class AcpExecutor(Executor):
                 error = resp["error"]
                 message = error.get("message", error) if isinstance(error, dict) else error
                 raise RuntimeError(
-                    "ACP session/new requires authentication, but the agent "
+                    f"ACP {method} requires authentication, but the agent "
                     "advertises no headless auth method (browser-only or "
                     f"malformed authMethods): {message}"
                 )
             return resp
         await self._authenticate(method_id)
-        return await self._rpc(_AGENT_METHOD_SESSION_NEW, params, timeout=_INIT_TIMEOUT_SECONDS)
+        return await self._rpc(method, params, timeout=_INIT_TIMEOUT_SECONDS)
 
     def _session_new_params(self) -> _AcpJsonObject:
         """The ``session/new`` params every agent gets, whatever its config."""
@@ -1498,7 +1502,7 @@ class AcpExecutor(Executor):
 
         resp = await self._rpc(_AGENT_METHOD_SESSION_NEW, params, timeout=_INIT_TIMEOUT_SECONDS)
         if "error" in resp and not self._authenticated and _is_auth_required_error(resp["error"]):
-            resp = await self._authenticate_and_retry_session_new(resp, params)
+            resp = await self._authenticate_and_retry_session_setup(resp, params)
         if "error" in resp:
             raise RuntimeError(
                 f"ACP session/new failed: {resp['error'].get('message', resp['error'])}"

@@ -16002,3 +16002,20 @@ async def test_skill_command_forwards_a_genie_session_mode_from_its_launch_args(
 
     assert forwarded, "the skill command reached no runner"
     assert forwarded[-1]["genie_permission_mode"] == "ask-for-approval"
+
+
+async def test_cancel_task_routes_only_to_existing_runner(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    runner = AsyncMock()
+    runner.post.return_value = httpx.Response(204)
+    resolve = AsyncMock(return_value=runner)
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", resolve)
+    path = f"/v1/sessions/{session['id']}/tasks/cancel"
+    assert (await client.post(path, json={"handle": "job"})).status_code == 204
+    assert resolve.await_args.kwargs["for_control"]
+    assert runner.post.await_args.kwargs["json"] == {"type": "cancel_task", "handle": "job"}
+    runner.post.return_value = httpx.Response(409)
+    assert (await client.post(path, json={"handle": "stale"})).status_code == 409

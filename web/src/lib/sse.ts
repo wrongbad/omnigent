@@ -62,6 +62,9 @@ import type {
   SessionCodexApprovalModeEvent,
   SessionReasoningEffortEvent,
   SessionAgentChangedEvent,
+  SessionTaskControlsEvent,
+  TaskControl,
+  SessionNoticeEvent,
   SessionTodosEvent,
   SessionSandboxStatusEvent,
   McpServerStartup,
@@ -535,6 +538,9 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
   if (eventType === "response.compaction.completed") {
     const tt = data.total_tokens;
     return {
+      ...(typeof data.retained_summary === "string"
+        ? { retainedSummary: data.retained_summary }
+        : {}),
       type: "compaction_completed",
       totalTokens: typeof tt === "number" ? tt : null,
     } satisfies CompactionCompleted;
@@ -764,6 +770,43 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       agentId,
       agentName,
     } satisfies SessionAgentChangedEvent;
+  }
+  if (eventType === "session.task_controls") {
+    const conversationId = data.conversation_id;
+    if (typeof conversationId !== "string" || !conversationId || !Array.isArray(data.tasks))
+      return null;
+    const tasks = data.tasks.filter(
+      (task): task is TaskControl =>
+        task &&
+        typeof task.id === "string" &&
+        typeof task.label === "string" &&
+        typeof task.kind === "string" &&
+        typeof task.handle === "string" &&
+        task.handle.length > 0,
+    );
+    return {
+      type: "session_task_controls",
+      conversationId,
+      tasks,
+    } satisfies SessionTaskControlsEvent;
+  }
+  if (eventType === "session.notice") {
+    const { conversation_id, title, severity, description } = data;
+    if (
+      typeof conversation_id !== "string" ||
+      !conversation_id ||
+      typeof title !== "string" ||
+      !title ||
+      typeof severity !== "string"
+    )
+      return null;
+    return {
+      type: "session_notice",
+      conversationId: conversation_id,
+      title,
+      severity,
+      ...(typeof description === "string" ? { description } : {}),
+    } satisfies SessionNoticeEvent;
   }
   if (eventType === "session.todos") {
     const conversationId = data.conversation_id;

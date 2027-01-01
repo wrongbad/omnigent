@@ -1953,3 +1953,30 @@ describe("session.model_options (FLAT envelope)", () => {
     expect(out).toEqual([]);
   });
 });
+
+it("keeps agent notices separate from turn errors", () => {
+  expect(
+    parse("session.notice", {
+      conversation_id: "conv_1",
+      severity: "error",
+      title: "Offline",
+      description: "Retry later",
+    }),
+  ).toEqual([
+    {
+      type: "session_notice",
+      conversationId: "conv_1",
+      severity: "error",
+      title: "Offline",
+      description: "Retry later",
+    },
+  ]);
+  expect(parse("session.notice", { conversation_id: "conv_1", severity: "info" })).toEqual([]);
+});
+
+it("accepts only live task controls with a handle", () => {
+  const job = { id: "job", kind: "tool_call", handle: "live", label: "Build" };
+  expect(
+    parse("session.task_controls", { conversation_id: "conv_1", tasks: [job, {}, null] }),
+  ).toEqual([{ type: "session_task_controls", conversationId: "conv_1", tasks: [job] }]);
+});

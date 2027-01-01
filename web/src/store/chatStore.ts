@@ -114,6 +114,7 @@ import type {
   TerminalCommandEvent,
   SessionViewer,
   StreamEvent,
+  TaskControl,
 } from "@/lib/events";
 import { createPresenceIdleTracker } from "@/lib/presenceIdle";
 import { randomUUID } from "@/lib/randomUUID";
@@ -947,6 +948,8 @@ export interface ConversationState {
    * tracked (or an older runner reported only the count).
    */
   backgroundTasks: BackgroundTaskInfo[];
+  /** Current cancellation handles, scoped to the agent process. */
+  taskControls: TaskControl[];
   /**
    * Whether the agent takes messages while it works. A message sent mid-turn
    * then goes out at once instead of waiting in the queue.
@@ -2781,6 +2784,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   status: "idle",
   sessionStatus: "idle",
   backgroundTaskCount: 0,
+  taskControls: [],
   backgroundTasks: [],
   concurrentPrompts: false,
   backgroundAgents: [],
@@ -10906,6 +10910,27 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         }
       }
       return;
+    case "session_task_controls":
+      if (event.conversationId === sourceConversationId)
+        applyToNamedConversation(event.conversationId, { taskControls: event.tasks });
+      return;
+    case "session_notice": {
+      if (
+        event.conversationId !== sourceConversationId ||
+        event.conversationId !== useChatStore.getState().conversationId
+      )
+        return;
+      const show =
+        event.severity === "error"
+          ? toast.error
+          : event.severity === "warning"
+            ? toast.warning
+            : event.severity === "info"
+              ? toast.info
+              : toast;
+      show(event.title, { description: event.description });
+      return;
+    }
     case "session_todos":
       // Replace the todo list entirely — each event carries the full
       // current list, not a diff.

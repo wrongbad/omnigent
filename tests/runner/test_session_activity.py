@@ -63,6 +63,8 @@ class _LiveHarness(_ScriptedHarnessClient):
 
     async def post(self, url: str, *, json: dict[str, Any], timeout: Any = None) -> Any:
         self.forwarded.append(json)
+        if json.get("type") == "cancel_task":
+            return httpx.Response(204, request=httpx.Request("POST", "http://h" + url))
         return httpx.Response(202, request=httpx.Request("POST", "http://h" + url))
 
     def emit(self, *events: dict[str, Any]) -> None:
@@ -212,3 +214,13 @@ async def test_stop_leaves_a_running_background_call_unanswered(session: _Sessio
     assert answered == ["call_stopped"]
     session.harness.finish_turn()
     await session.until_idle()
+
+
+async def test_cancel_task_forwards_without_starting_or_interrupting_turn(
+    session: _Session,
+) -> None:
+    event = {"type": "cancel_task", "handle": "job"}
+    response = await session.client.post(f"/v1/sessions/{_SESSION}/events", json=event)
+    assert response.status_code == 204
+    assert session.harness.forwarded == [event]
+    assert not session.harness.turns

@@ -1105,6 +1105,22 @@
         "title": "BrowserActionRequestEvent",
         "type": "object"
       },
+      "CancelTaskRequest": {
+        "description": "The handle from a live session.task_controls event.",
+        "properties": {
+          "handle": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Handle",
+            "type": "string"
+          }
+        },
+        "required": [
+          "handle"
+        ],
+        "title": "CancelTaskRequest",
+        "type": "object"
+      },
       "CancelledEvent": {
         "description": "Terminal event for a turn cancelled before completion.",
         "properties": {
@@ -2077,6 +2093,18 @@
             ],
             "default": null,
             "title": "Compacted Messages"
+          },
+          "retained_summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Retained Summary"
           },
           "sequence_number": {
             "anyOf": [
@@ -9925,6 +9953,7 @@
             "session.mcp_startup": "#/components/schemas/SessionMcpStartupEvent",
             "session.model": "#/components/schemas/SessionModelEvent",
             "session.model_options": "#/components/schemas/SessionModelOptionsEvent",
+            "session.notice": "#/components/schemas/SessionNoticeEvent",
             "session.permission_mode": "#/components/schemas/SessionPermissionModeEvent",
             "session.presence": "#/components/schemas/SessionPresenceEvent",
             "session.reasoning_effort": "#/components/schemas/SessionReasoningEffortEvent",
@@ -9933,6 +9962,7 @@
             "session.sandbox_status": "#/components/schemas/SessionSandboxStatusEvent",
             "session.status": "#/components/schemas/SessionStatusEvent",
             "session.superseded": "#/components/schemas/SessionSupersededEvent",
+            "session.task_controls": "#/components/schemas/SessionTaskControlsEvent",
             "session.terminal.activity": "#/components/schemas/SessionTerminalActivityEvent",
             "session.terminal_pending": "#/components/schemas/SessionTerminalPendingEvent",
             "session.title": "#/components/schemas/SessionTitleEvent",
@@ -9976,6 +10006,12 @@
           },
           {
             "$ref": "#/components/schemas/SessionAgentChangedEvent"
+          },
+          {
+            "$ref": "#/components/schemas/SessionTaskControlsEvent"
+          },
+          {
+            "$ref": "#/components/schemas/SessionNoticeEvent"
           },
           {
             "$ref": "#/components/schemas/SessionTodosEvent"
@@ -13555,6 +13591,61 @@
         "title": "SessionNativeToolItem",
         "type": "object"
       },
+      "SessionNoticeEvent": {
+        "description": "Transient agent notice. Severity never changes the turn outcome.",
+        "properties": {
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Description"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "severity": {
+            "title": "Severity",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "type": {
+            "const": "session.notice",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "conversation_id",
+          "title",
+          "severity"
+        ],
+        "title": "SessionNoticeEvent",
+        "type": "object"
+      },
       "SessionPageBoundary": {
         "description": "Last visible primary-page row, before family context is appended.",
         "properties": {
@@ -15853,6 +15944,50 @@
           "target_conversation_id"
         ],
         "title": "SessionSupersededEvent",
+        "type": "object"
+      },
+      "SessionTaskControlsEvent": {
+        "description": "Ephemeral handles, replaced whenever a task gains or loses cancellation support.",
+        "properties": {
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "tasks": {
+            "items": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "title": "Tasks",
+            "type": "array"
+          },
+          "type": {
+            "const": "session.task_controls",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "conversation_id",
+          "tasks"
+        ],
+        "title": "SessionTaskControlsEvent",
         "type": "object"
       },
       "SessionTerminalActivityEvent": {
@@ -31929,6 +32064,52 @@
           }
         },
         "summary": "Stream Session",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/tasks/cancel": {
+      "post": {
+        "description": "Ask the current harness to stop one task. Completion arrives on the session stream.",
+        "operationId": "cancel_task_v1_sessions__session_id__tasks_cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CancelTaskRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Task",
         "tags": [
           "sessions"
         ]

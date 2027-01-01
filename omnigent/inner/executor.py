@@ -293,6 +293,37 @@ class CompactionStarted(ExecutorEvent):
 
 
 @dataclass
+class TaskControls(ExecutorEvent):
+    """Live cancellation handles for individual tasks, including foreground tools."""
+
+    tasks: list[dict[str, str]]
+
+
+@dataclass
+class AgentNotice(ExecutorEvent):
+    """A live notification, separate from messages and turn failures."""
+
+    severity: str
+    title: str
+    description: str | None = None
+
+
+@dataclass
+class AgentPlan(ExecutorEvent):
+    """Current display tasks across all of the agent's plans."""
+
+    todos: list[dict[str, str]]
+
+
+@dataclass
+class CompactionEnded(ExecutorEvent):
+    """Display-only compaction. The agent owns its context and the transcript stays intact."""
+
+    completed: bool
+    retained_summary: str = ""
+
+
+@dataclass
 class CompactionComplete(ExecutorEvent):
     """The harness compacted its internal context.
 
@@ -337,6 +368,17 @@ class SessionActivity(ExecutorEvent):
 
     background_tasks: list[dict[str, str]] | None = None
     needs_turn: bool = False
+
+
+BetweenTurnEvent = (
+    TaskControls
+    | SessionActivity
+    | ToolCallComplete
+    | AgentNotice
+    | AgentPlan
+    | CompactionStarted
+    | CompactionEnded
+)
 
 
 @dataclass
@@ -907,7 +949,12 @@ class Executor:
         """
         return False
 
-    async def session_activity(self) -> AsyncIterator[SessionActivity | ToolCallComplete]:
+    async def cancel_task(self, handle: str) -> bool:
+        """Request cancellation of a live task. Its final event determines the outcome."""
+        del handle
+        return False
+
+    async def session_activity(self) -> AsyncIterator[BetweenTurnEvent]:
         """Yield what such an agent does while no turn is open, until the agent ends."""
         return
         yield  # Makes this an async generator.

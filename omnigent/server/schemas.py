@@ -5109,6 +5109,24 @@ class SessionAgentChangedEvent(_SSEEventBase):
     agent_name: str
 
 
+class SessionTaskControlsEvent(_SSEEventBase):
+    """Ephemeral handles, replaced whenever a task gains or loses cancellation support."""
+
+    type: Literal["session.task_controls"]
+    conversation_id: str
+    tasks: list[dict[str, str]]
+
+
+class SessionNoticeEvent(_SSEEventBase):
+    """Transient agent notice. Severity never changes the turn outcome."""
+
+    type: Literal["session.notice"]
+    conversation_id: str
+    title: str
+    severity: str
+    description: str | None = None
+
+
 class SessionTodosEvent(_SSEEventBase):
     """
     Plan/TODO update from a native terminal-backed session.
@@ -6302,6 +6320,8 @@ class CompactionCompletedEvent(_SSEEventBase):
         if truncation-based or server-side.
     """
 
+    # Display only. Unlike summary, this never replaces conversation history.
+    retained_summary: str | None = None
     type: Literal["response.compaction.completed"]
     total_tokens: int | None = None
     summary: str | None = None
@@ -6558,6 +6578,8 @@ ServerStreamEvent = Annotated[
     | SessionCodexApprovalModeEvent
     | SessionBackgroundTasksEvent
     | SessionAgentChangedEvent
+    | SessionTaskControlsEvent
+    | SessionNoticeEvent
     | SessionTodosEvent
     | SessionTerminalPendingEvent
     | SessionSandboxStatusEvent

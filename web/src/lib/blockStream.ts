@@ -833,6 +833,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
 
     case "compaction_completed": {
       yield {
+        ...(event.retainedSummary ? { retainedSummary: event.retainedSummary } : {}),
         type: "compaction",
         ctx: ctx(state),
       } satisfies CompactionBlock;

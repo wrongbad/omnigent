@@ -5291,6 +5291,9 @@ class _BetweenTurnsExecutor(Executor):
     def runs_between_turns(self) -> bool:
         return True
 
+    async def cancel_task(self, handle: str) -> bool:
+        return handle == "live"
+
     async def run_turn(
         self, messages: Any, tools: Any, system_prompt: str, config: Any = None
     ) -> AsyncIterator[Any]:
@@ -5306,8 +5309,18 @@ class _BetweenTurnsExecutor(Executor):
         return True
 
     async def session_activity(self) -> AsyncIterator[Any]:
-        from omnigent.inner.executor import SessionActivity, ToolCallComplete, ToolCallStatus
+        from omnigent.inner.executor import (
+            AgentNotice,
+            AgentPlan,
+            CompactionEnded,
+            SessionActivity,
+            ToolCallComplete,
+            ToolCallStatus,
+        )
 
+        yield AgentNotice("warning", "Offline")
+        yield AgentPlan([])
+        yield CompactionEnded(True, "retained")
         yield ToolCallComplete(
             name="shell",
             status=ToolCallStatus.SUCCESS,
@@ -5344,7 +5357,20 @@ async def test_agent_that_works_between_turns_reports_it_and_is_joined() -> None
         ]
         assert report["background_tasks"][0]["id"] == "call_job"
 
-        output, finished = _sse_events((await client.get(activity_path)).text)
+        for handle, expected in (("live", 204), ("stale", 409)):
+            response = await client.post(
+                "/v1/sessions/conv_live_mcp/events", json={"type": "cancel_task", "handle": handle}
+            )
+            assert response.status_code == expected
+        assert executor.turn_messages == [[]]
+
+        notice, plan, marker, output, finished = _sse_events(
+            (await client.get(activity_path)).text
+        )
+        assert notice["type"] == "session.notice" and notice["conversation_id"] == "conv_live_mcp"
+        assert plan["type"] == "session.todos" and plan["todos"] == []
+        assert marker["type"] == "response.compaction.completed"
+        assert marker["retained_summary"] == "retained" and not marker.get("summary")
     assert output["item"]["type"] == "function_call_output"
     assert (output["item"]["call_id"], output["item"]["output"]) == ("call_job", "built")
     assert (finished["background_tasks"], finished["needs_turn"]) == ([], True)

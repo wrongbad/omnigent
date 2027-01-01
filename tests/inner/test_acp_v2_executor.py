@@ -524,3 +524,92 @@ async def test_restart_resumes_only_the_original_conversation(
         with contextlib.suppress(asyncio.CancelledError):
             await task
         await restarted.executor._stop_pump()
+
+
+async def test_display_updates_between_turns_do_not_request_a_turn(agent: ScriptedAgent) -> None:
+    from omnigent.inner.executor import AgentNotice, AgentPlan, CompactionEnded, CompactionStarted
+
+    await completed_turn(agent)
+    agent.update("notice", title="Offline", severity="error", description="Retry later")
+    agent.update(
+        "plan_update",
+        plan={
+            "type": "items",
+            "planId": "a",
+            "entries": [
+                {"content": "Read", "status": "completed"},
+                {"content": "Discard", "status": "cancelled"},
+            ],
+        },
+    )
+    agent.update("plan_update", plan={"type": "markdown", "planId": "b", "content": "# Write"})
+    agent.update("plan_removed", planId="unknown")
+    agent.update("plan_removed", planId="a")
+    agent.update("plan_removed", planId="b")
+    for text in ["hello", " world"]:
+        agent.update(
+            "compaction_summary_chunk", compactionId="one", content={"type": "text", "text": text}
+        )
+    agent.update("compaction_update", compactionId="one", status="completed")
+    agent.update("compaction_update", compactionId="one", status="completed")
+    agent.update("compaction_update", compactionId="two", status="cancelled")
+    agent.update("compaction_update", compactionId="three", status="in_progress")
+    agent.update(
+        "compaction_update",
+        compactionId="three",
+        status="completed",
+        summary=[{"type": "text", "text": "replacement"}],
+    )
+    read = {"content": "Read", "activeForm": "Read", "status": "completed"}
+    write = {"content": "# Write", "activeForm": "# Write", "status": "pending"}
+    expected = [
+        AgentNotice("error", "Offline", "Retry later"),
+        AgentPlan([read]),
+        AgentPlan([read, write]),
+        AgentPlan([write]),
+        AgentPlan([]),
+        CompactionStarted(),
+        CompactionEnded(True, "hello world"),
+        CompactionEnded(False),
+        CompactionStarted(),
+        CompactionEnded(True, "replacement"),
+    ]
+    async with (
+        asyncio.timeout(2),
+        contextlib.aclosing(agent.executor.session_activity()) as activity,
+    ):
+        assert [await anext(activity) for _ in expected] == expected
+
+
+@pytest.mark.parametrize(
+    ("kind", "field"), [("tool_call", "toolCallId"), ("terminal", "terminalId")]
+)
+async def test_individual_cancel_tracks_current_capabilities(
+    agent: ScriptedAgent, kind: str, field: str
+) -> None:
+    from omnigent.inner.executor import TaskControls
+
+    await completed_turn(agent)
+    update = {"sessionUpdate": kind + "_update", field: "job", "capabilities": {"cancel": {}}}
+
+    def apply(**patch: object) -> None:
+        agent.executor._apply_update({"sessionId": SESSION, "update": {**update, **patch}})
+
+    apply()
+    control = agent.executor._events.popleft()
+    assert isinstance(control, TaskControls)
+    handle = control.tasks[0]["handle"]
+    task = asyncio.create_task(agent.executor.cancel_task(handle))
+    request = await agent.request(kind + "/cancel")
+    assert request["params"] == {"sessionId": SESSION, field: "job"}
+    agent.reply(request, {})
+    assert await task
+    assert agent.executor._task_controls() == control
+    apply(capabilities=None)
+    assert not await agent.executor.cancel_task(handle)
+    apply()
+    new_handle = agent.executor._task_controls().tasks[0]["handle"]
+    assert new_handle != handle
+    apply(**({"status": "completed"} if kind == "tool_call" else {"exitStatus": {"exitCode": 0}}))
+    assert not await agent.executor.cancel_task(new_handle)
+    assert not any(message.get("method") == "session/cancel" for message in agent.sent)

@@ -608,6 +608,7 @@ export interface CompactionInProgressBlock {
 
 /** Conversation compaction finished. Emitted from `response.compaction.completed`. */
 export interface CompactionBlock {
+  retainedSummary?: string;
   type: "compaction";
   ctx: BlockContext;
 }

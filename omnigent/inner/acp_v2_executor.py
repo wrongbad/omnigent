@@ -22,6 +22,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import secrets
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
@@ -44,6 +45,11 @@ from .acp_executor import (
 )
 from .executor import (
     CONVERSATION_ID_EXTRA_KEY,
+    AgentNotice,
+    AgentPlan,
+    BetweenTurnEvent,
+    CompactionEnded,
+    CompactionStarted,
     EnqueuedContent,
     ExecutorConfig,
     ExecutorError,
@@ -52,6 +58,7 @@ from .executor import (
     ModelOptionsReported,
     ReasoningChunk,
     SessionActivity,
+    TaskControls,
     TextChunk,
     ToolCallComplete,
     ToolCallRequest,
@@ -160,6 +167,10 @@ class AcpV2Executor(AcpExecutor):
         self._terminals: dict[str, _AcpJsonObject] = {}
         self._terminal_output: dict[str, bytearray] = {}
         self._subagent_titles: dict[str, str] = {}
+        self._controls: dict[tuple[str, str], tuple[str, str]] = {}
+        self._plans: dict[str, list[dict[str, str]]] = {}
+        self._compactions: dict[str, list[str]] = {}
+        self._finished_compactions: set[str] = set()
         self._background: list[_AcpJsonObject] = []
         self._message_text: dict[str, str] = {}
         self._last_message_id: str | None = None
@@ -205,6 +216,12 @@ class AcpV2Executor(AcpExecutor):
         self._terminals.clear()
         self._terminal_output.clear()
         self._subagent_titles.clear()
+        if self._controls:
+            self._controls.clear()
+            self._events.append(TaskControls([]))
+        self._plans.clear()
+        self._compactions.clear()
+        self._finished_compactions.clear()
         self._background = []
         self._message_text.clear()
         self._last_message_id = None
@@ -499,6 +516,20 @@ class AcpV2Executor(AcpExecutor):
         elif kind == "subagent_update":
             if update.get("title"):
                 self._subagent_titles[str(update.get("sessionId"))] = str(update["title"])
+        elif kind in ("plan_update", "plan_removed"):
+            self._apply_plan(update)
+        elif kind in ("compaction_update", "compaction_summary_chunk"):
+            self._apply_compaction(update)
+        elif kind == "notice":
+            title, description = update.get("title"), update.get("description")
+            if isinstance(title, str) and title:
+                self._events.append(
+                    AgentNotice(
+                        severity=str(update.get("severity") or "info"),
+                        title=title,
+                        description=description if isinstance(description, str) else None,
+                    )
+                )
         elif kind == "usage_update":
             size, used = update.get("size"), update.get("used")
             if isinstance(size, int) and size > 0:
@@ -507,6 +538,52 @@ class AcpV2Executor(AcpExecutor):
                 self._context_used = used
         elif kind == "config_option_update":
             self._note_config_options(update.get("configOptions"))
+
+    def _apply_plan(self, update: _AcpJsonObject) -> None:
+        removing = update["sessionUpdate"] == "plan_removed"
+        plan = update if removing else update.get("plan")
+        if not isinstance(plan, dict) or not isinstance(plan.get("planId"), str):
+            return
+        key = plan["planId"]
+        if removing:
+            if self._plans.pop(key, None) is None:
+                return
+        else:
+            entries = plan.get("entries")
+            if plan.get("type") == "markdown":
+                entries = [{"content": plan.get("content"), "status": "pending"}]
+            if not isinstance(entries, list):
+                return
+            todos: list[dict[str, str]] = []
+            for entry in entries:
+                if not isinstance(entry, dict) or not isinstance(entry.get("content"), str):
+                    continue
+                content, status = entry["content"], entry.get("status")
+                if status == "cancelled":
+                    continue
+                if status not in ("in_progress", "completed"):
+                    status = "pending"
+                todos.append({"content": content, "activeForm": content, "status": status})
+            self._plans[key] = todos
+        self._events.append(AgentPlan([row for rows in self._plans.values() for row in rows]))
+
+    def _apply_compaction(self, update: _AcpJsonObject) -> None:
+        key = update.get("compactionId")
+        if not isinstance(key, str) or key in self._finished_compactions:
+            return
+        first = key not in self._compactions
+        chunks = self._compactions.setdefault(key, [])
+        if update["sessionUpdate"] == "compaction_summary_chunk":
+            chunks.append(_text_of(update.get("content")))
+        elif "summary" in update:
+            chunks[:] = [_text_of(update["summary"])]
+        status = update.get("status") or "in_progress"
+        if status in ("completed", "failed", "cancelled"):
+            self._finished_compactions.add(key)
+            del self._compactions[key]
+            self._events.append(CompactionEnded(status == "completed", "".join(chunks)))
+        elif first and status == "in_progress":
+            self._events.append(CompactionStarted())
 
     def _apply_state(self, update: _AcpJsonObject) -> None:
         state = update.get("state")
@@ -552,6 +629,9 @@ class AcpV2Executor(AcpExecutor):
         if record.get("status") in _FINAL_TOOL_STATUSES:
             return
         _patch(record, update)
+        self._update_control(
+            "tool_call", call_id, record, record.get("status") in _FINAL_TOOL_STATUSES
+        )
         self._cache_tool_announcement(record, "")
         status = record.get("status", "pending")
         if (announce or status != "pending") and call_id not in self._announced_calls:
@@ -613,9 +693,59 @@ class AcpV2Executor(AcpExecutor):
             output += _decode_bytes(update.get("data"))
         else:
             _patch(self._terminals.setdefault(terminal_id, {}), update)
+            terminal = self._terminals[terminal_id]
+            self._update_control("terminal", terminal_id, terminal, "exitStatus" in terminal)
             if "output" in update:
                 output[:] = _decode_bytes((update["output"] or {}).get("data"))
         del output[:-_MAX_TERMINAL_BYTES]
+
+    def _update_control(self, kind: str, item_id: str, record: _AcpJsonObject, done: bool) -> None:
+        # A revoked and re-advertised capability gets a fresh handle. A stale
+        # button must never cancel a different job after a process restart.
+        key = (kind, item_id)
+        previous = self._controls.get(key)
+        capabilities = record.get("capabilities")
+        if (
+            not done
+            and isinstance(capabilities, dict)
+            and isinstance(capabilities.get("cancel"), dict)
+        ):
+            title = str(record.get("title") or record.get("command") or item_id)
+            if previous and previous[1] == title:
+                return
+            self._controls[key] = (previous[0] if previous else secrets.token_urlsafe(18), title)
+        elif self._controls.pop(key, None) is None:
+            return
+        self._events.append(self._task_controls())
+
+    def _task_controls(self) -> TaskControls:
+        # A shell call can expose its terminal as a second handle for the same job.
+        linked = {
+            block.get("terminalId")
+            for kind, key in self._controls
+            if kind == "tool_call"
+            for block in self._tool_calls[key].get("content") or ()
+            if isinstance(block, dict) and block.get("type") == "terminal"
+        }
+        return TaskControls(
+            [
+                {"handle": handle, "label": title, "kind": kind, "id": item_id}
+                for (kind, item_id), (handle, title) in self._controls.items()
+                if kind != "terminal" or item_id not in linked
+            ]
+        )
+
+    async def cancel_task(self, handle: str) -> bool:
+        if self._session_id is None:
+            return False
+        for (kind, item_id), (token, _) in self._controls.items():
+            if token == handle:
+                field = "terminalId" if kind == "terminal" else "toolCallId"
+                response = await self._rpc(
+                    f"{kind}/cancel", {"sessionId": self._session_id, field: item_id}, timeout=10
+                )
+                return "result" in response
+        return False
 
     def _activity(self) -> SessionActivity:
         return SessionActivity(
@@ -745,6 +875,8 @@ class AcpV2Executor(AcpExecutor):
         try:
             # Every turn restates the tally, so a restarted server or runner has it.
             yield self._activity()
+            if self._controls:
+                yield self._task_controls()
             if messages:
                 blocks = self._build_prompt_blocks(
                     messages, "" if self._sends_system_prompt_natively() else system_prompt
@@ -839,13 +971,11 @@ class AcpV2Executor(AcpExecutor):
             )
         return TurnComplete(response=text, usage=usage)
 
-    async def session_activity(self) -> AsyncIterator[SessionActivity | ToolCallComplete]:
+    async def session_activity(self) -> AsyncIterator[BetweenTurnEvent]:
         while True:
             changed = self._changed
             if self._turn is None:
-                if self._events and isinstance(
-                    self._events[0], (SessionActivity, ToolCallComplete)
-                ):
+                if self._events and isinstance(self._events[0], BetweenTurnEvent):
                     yield self._events.popleft()  # type: ignore[misc]
                     continue
                 if self._agent_gone or self._closed:

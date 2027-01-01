@@ -1,12 +1,40 @@
 import { memo, useEffect, useId, useRef, useState } from "react";
 import { ChevronRightIcon, Loader2Icon, SquareTerminalIcon } from "lucide-react";
 
+import { toast } from "sonner";
+import { cancelSessionTask } from "@/lib/sessionsApi";
+import type { TaskControl } from "@/lib/events";
 import { useAgentTurnActive } from "@/components/chat/chatBubbleParts";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import type { BackgroundTaskInfo } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useChatStore } from "@/store/chatStore";
+
+function CancelTask({ conversationId, task }: { conversationId: string; task: TaskControl }) {
+  const [pending, setPending] = useState(false);
+  async function cancel() {
+    setPending(true);
+    try {
+      await cancelSessionTask(conversationId, task.handle);
+    } catch {
+      setPending(false);
+      toast.error("Could not stop the task. It may have already finished.");
+    }
+  }
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="xs"
+      disabled={pending}
+      aria-label={`Stop ${task.label}`}
+      onClick={() => void cancel()}
+    >
+      {pending ? "Stopping…" : "Stop"}
+    </Button>
+  );
+}
 
 function taskLabel(task: BackgroundTaskInfo): string {
   const description = task.description?.trim();
@@ -84,10 +112,14 @@ export const BackgroundTaskIndicator = memo(function BackgroundTaskIndicator({
 }: {
   className?: string;
 }) {
+  const controls = useChatStore((s) => s.taskControls);
   const bgCount = useChatStore((s) => s.backgroundTaskCount);
   const bgTasks = useChatStore((s) => s.backgroundTasks);
   const conversationId = useChatStore((s) => s.conversationId);
   const agentWorking = useAgentTurnActive();
+  const background = bgTasks.slice(0, bgCount);
+  const extra = controls.filter((control) => !background.some((task) => task.id === control.id));
+  const count = bgCount + extra.length;
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   // Escape returns to the trigger; session switches must never move focus.
@@ -97,8 +129,8 @@ export const BackgroundTaskIndicator = memo(function BackgroundTaskIndicator({
   // render below) keeps it from re-opening if the count later recovers, and
   // never moves focus itself.
   useEffect(() => {
-    if (bgCount <= 0) setOpen(false);
-  }, [bgCount]);
+    if (count <= 0) setOpen(false);
+  }, [count]);
   // The tally is session-local: a conversation switch starts closed. Flag the
   // reason so the close never yanks focus to the new session's trigger.
   useEffect(() => {
@@ -113,16 +145,24 @@ export const BackgroundTaskIndicator = memo(function BackgroundTaskIndicator({
     setOpen(next);
   };
 
-  if (bgCount <= 0) return null;
+  if (count <= 0) return null;
 
-  const countLabel = `${bgCount} background task${bgCount === 1 ? "" : "s"}`;
+  const countLabel = extra.length
+    ? `${count} active task${count === 1 ? "" : "s"}`
+    : `${bgCount} background task${bgCount === 1 ? "" : "s"}`;
   const statusLabel = agentWorking
     ? `Agent working — ${countLabel} still running`
     : `${countLabel} still running`;
   // The count is authoritative in both directions: an over-long detail list
   // is clamped, a short one is acknowledged as partially unavailable.
-  const displayedTasks = bgTasks.slice(0, bgCount);
-  const undetailed = bgCount - displayedTasks.length;
+  const displayedTasks: (BackgroundTaskInfo & { control?: TaskControl })[] = [
+    ...background.map((task) => ({
+      ...task,
+      control: controls.find((item) => item.id === task.id),
+    })),
+    ...extra.map((control) => ({ id: control.id, description: control.label, control })),
+  ];
+  const undetailed = count - displayedTasks.length;
 
   return (
     <>
@@ -155,7 +195,7 @@ export const BackgroundTaskIndicator = memo(function BackgroundTaskIndicator({
             ) : (
               <SquareTerminalIcon className="size-3.5" strokeWidth={1.5} aria-hidden="true" />
             )}
-            {bgCount}
+            {count}
           </Button>
         </PopoverTrigger>
         <PopoverContent
@@ -188,10 +228,14 @@ export const BackgroundTaskIndicator = memo(function BackgroundTaskIndicator({
             <>
               <ul className="flex flex-col">
                 {displayedTasks.map((task, i) => {
+                  const control = task.control;
                   const label = taskLabel(task);
                   const command = task.command?.trim();
                   return (
-                    <li key={task.id ?? i} className="flex items-start gap-2 px-1 py-2">
+                    <li
+                      key={control?.handle ?? task.id ?? i}
+                      className="flex items-start gap-2 px-1 py-2"
+                    >
                       <span className="flex h-5 w-4 shrink-0 items-center justify-center text-muted-foreground">
                         <SquareTerminalIcon className="size-4" aria-hidden="true" />
                       </span>
@@ -204,22 +248,26 @@ export const BackgroundTaskIndicator = memo(function BackgroundTaskIndicator({
                           </span>
                         )}
                       </div>
-                      <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
-                        <span
-                          role="status"
-                          aria-label="Running"
-                          className="size-3.5 animate-spin rounded-full motion-reduce:animate-none"
-                          style={{
-                            animationDuration: "1.6s",
-                            background:
-                              "conic-gradient(from 0deg, transparent 0deg, currentColor 360deg)",
-                            WebkitMask:
-                              "radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 2px))",
-                            mask: "radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 2px))",
-                          }}
-                        />
-                        <span aria-hidden="true">Running</span>
-                      </span>
+                      {control && conversationId ? (
+                        <CancelTask conversationId={conversationId} task={control} />
+                      ) : (
+                        <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+                          <span
+                            role="status"
+                            aria-label="Running"
+                            className="size-3.5 animate-spin rounded-full motion-reduce:animate-none"
+                            style={{
+                              animationDuration: "1.6s",
+                              background:
+                                "conic-gradient(from 0deg, transparent 0deg, currentColor 360deg)",
+                              WebkitMask:
+                                "radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 2px))",
+                              mask: "radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 2px))",
+                            }}
+                          />
+                          <span aria-hidden="true">Running</span>
+                        </span>
+                      )}
                     </li>
                   );
                 })}

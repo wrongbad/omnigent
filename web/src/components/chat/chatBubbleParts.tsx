@@ -1167,7 +1167,8 @@ export const BubbleView = memo(
     if (bubble.kind === "compaction_loading") {
       return <CompactionLoadingIndicator createdAtS={bubble.createdAtS} />;
     }
-    if (bubble.kind === "compaction") return <CompactionMarker />;
+    if (bubble.kind === "compaction")
+      return <CompactionMarker retainedSummary={bubble.retainedSummary} />;
     if (bubble.kind === "subagent_activity") {
       return <ActivityNotice data={bubble.data} />;
     }

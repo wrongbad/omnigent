@@ -2444,3 +2444,17 @@ export async function approve(
     await readJsonOrThrow<{ queued: boolean; item_id?: string; already_answered?: boolean }>(res),
   );
 }
+
+/** Request cancellation. Only the agent can report when the task actually stops. */
+export async function cancelSessionTask(sessionId: string, handle: string): Promise<void> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/tasks/cancel`,
+    {
+      method: "POST",
+      retryRateLimited: true,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ handle }),
+    },
+  );
+  if (!res.ok) throw await apiErrorFromResponse(res);
+}

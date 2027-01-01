@@ -30,7 +30,10 @@ from omnigent.harnesses.codex_native.shell_input import native_shell_authorizati
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.inner.executor import (
     CONVERSATION_ID_EXTRA_KEY,
+    AgentNotice,
+    AgentPlan,
     CompactionComplete,
+    CompactionEnded,
     CompactionStarted,
     EnqueuedContent,
     Executor,
@@ -49,6 +52,7 @@ from omnigent.inner.executor import (
     SubAgentCompleted,
     SubAgentStarted,
     SubAgentToolCall,
+    TaskControls,
     TextChunk,
     ToolCallComplete,
     ToolCallRequest,
@@ -1526,6 +1530,50 @@ class ExecutorAdapter(HarnessApp):
             ctx.native_acceptance = event.native_acceptance
             ctx.framework_context_injected = event.framework_context_injected
             ctx.framework_context_ids = event.framework_context_ids
+        elif isinstance(event, TaskControls):
+            from omnigent.server.schemas import SessionTaskControlsEvent
+
+            ctx.emit(
+                SessionTaskControlsEvent(
+                    type="session.task_controls",
+                    conversation_id=ctx.session_id or self._session_key,
+                    tasks=event.tasks,
+                )
+            )
+        elif isinstance(event, AgentNotice):
+            from omnigent.server.schemas import SessionNoticeEvent
+
+            ctx.emit(
+                SessionNoticeEvent(
+                    type="session.notice",
+                    conversation_id=ctx.session_id or self._session_key,
+                    title=event.title,
+                    severity=event.severity,
+                    description=event.description,
+                )
+            )
+        elif isinstance(event, AgentPlan):
+            from omnigent.server.schemas import SessionTodosEvent
+
+            ctx.emit(
+                SessionTodosEvent(
+                    type="session.todos",
+                    conversation_id=ctx.session_id or self._session_key,
+                    todos=event.todos,
+                )
+            )
+        elif isinstance(event, CompactionEnded):
+            from omnigent.server.schemas import CompactionCompletedEvent, CompactionFailedEvent
+
+            if event.completed:
+                ctx.emit(
+                    CompactionCompletedEvent(
+                        type="response.compaction.completed",
+                        retained_summary=event.retained_summary or None,
+                    )
+                )
+            else:
+                ctx.emit(CompactionFailedEvent(type="response.compaction.failed"))
         elif isinstance(event, CompactionStarted):
             from omnigent.server.schemas import CompactionInProgressEvent
 
@@ -1606,6 +1654,9 @@ class ExecutorAdapter(HarnessApp):
             )
         # ExecutorError handled by the caller (re-raises so the
         # scaffold can build a response.failed terminal event).
+
+    async def cancel_task(self, handle: str) -> bool:
+        return self._executor is not None and await self._executor.cancel_task(handle)
 
     def session_activity(self, session_id: str) -> AsyncIterator[HarnessStreamEvent] | None:
         executor = self._executor

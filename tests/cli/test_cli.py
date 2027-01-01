@@ -4716,6 +4716,7 @@ def test_run_harness_acp_slug_embeds_all_fields(
                             "send_model": True,
                             "model": "qwen-vl-max",
                             "env_passthrough": ["QWEN_API_KEY"],
+                            "protocol_version": 2,
                             "slug": "qwen",
                         }
                     ]
@@ -4745,6 +4746,7 @@ def test_run_harness_acp_slug_embeds_all_fields(
     assert acp_agent["send_model"] is True
     assert acp_agent["model"] == "qwen-vl-max"
     assert acp_agent["env_passthrough"] == ["QWEN_API_KEY"]
+    assert acp_agent["protocol_version"] == 2
     # Verify spawn env respects the embedded fields
     env = _build_acp_spawn_env(load(generated))
     assert env["HARNESS_ACP_COMMAND"] == "qwen --acp"

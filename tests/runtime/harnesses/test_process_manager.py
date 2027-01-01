@@ -674,6 +674,7 @@ async def test_release_reaps_term_resistant_process_when_graceful_wait_is_cancel
     manager._registry_lock = asyncio.Lock()
     manager._release_generations = {}
     manager._in_flight_response_ids = {}
+    manager._background_work = set()
     entry = process_manager_module._SubprocessEntry(
         process,
         _Client(),
@@ -1537,6 +1538,34 @@ async def test_idle_reaper_skips_in_flight_turn(
         assert not socket_path.exists()
     finally:
         await fast.shutdown()
+
+
+async def test_background_work_prevents_idle_reaping(tmp_path: Path) -> None:
+    """An agent still running a job after its turn is kept until the job ends."""
+    mgr = HarnessProcessManager(idle_timeout_s=0.05, reaper_interval_s=0.02, tmp_parent=tmp_path)
+    entry = _SubprocessEntry(
+        _FakeReapProc(),
+        _SlowCloseClient(0.0),
+        _FakeEndpoint(),
+        "acp",
+    )  # type: ignore[arg-type]
+    entry.last_used_at = time.monotonic()
+    mgr._entries = {"conv_job": entry}
+    mgr.set_background_work("conv_job", True)
+
+    reaper = asyncio.create_task(mgr._idle_reaper_loop())
+    try:
+        await asyncio.sleep(0.3)
+        assert not entry.process.killed, "harness was reaped with a job running"
+        mgr.set_background_work("conv_job", False)
+        deadline = time.monotonic() + 2.0
+        while not entry.process.killed:
+            assert time.monotonic() < deadline, "idle harness was never reaped"
+            await asyncio.sleep(0.02)
+    finally:
+        reaper.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await reaper
 
 
 async def test_native_activity_refresh_prevents_idle_reaping(tmp_path: Path) -> None:

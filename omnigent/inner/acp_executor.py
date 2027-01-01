@@ -744,6 +744,8 @@ class AcpAgentConfig:
     :param default_model: Model to restore when a per-turn override is cleared.
         ``None`` preserves the launch-model fallback; an empty string uses the
         model originally reported by the ACP session.
+    :param protocol_version: ACP major version to speak. ``2`` is driven by
+        :class:`omnigent.inner.acp_v2_executor.AcpV2Executor`.
     """
 
     command: str
@@ -758,6 +760,7 @@ class AcpAgentConfig:
     available_models: tuple[str, ...] = ()
     env_unset: tuple[str, ...] = ()
     default_model: str | None = None
+    protocol_version: int = 1
 
 
 class _AcpModelSwitchError(RuntimeError):
@@ -1308,9 +1311,12 @@ class AcpExecutor(Executor):
         self,
         method: str,
         params: _AcpJsonObject,
-        timeout: float = _INIT_TIMEOUT_SECONDS,
+        timeout: float | None = _INIT_TIMEOUT_SECONDS,
     ) -> _AcpJsonObject:
-        """Send a JSON-RPC 2.0 request and await its response."""
+        """Send a JSON-RPC 2.0 request and await its response.
+
+        ``timeout=None`` waits for as long as the agent runs.
+        """
         self._rpc_id += 1
         req_id = self._rpc_id
         loop = asyncio.get_event_loop()
@@ -1462,6 +1468,15 @@ class AcpExecutor(Executor):
         await self._authenticate(method_id)
         return await self._rpc(_AGENT_METHOD_SESSION_NEW, params, timeout=_INIT_TIMEOUT_SECONDS)
 
+    def _session_new_params(self) -> _AcpJsonObject:
+        """The ``session/new`` params every agent gets, whatever its config."""
+        return {
+            "cwd": self._cwd,
+            # ACP requires this field even with no per-session MCP servers; the
+            # helper returns [] when Omnigent MCP is disabled.
+            "mcpServers": self._session_mcp_servers(),
+        }
+
     async def _ensure_session(self) -> str:
         """Create (or reuse) an ACP session, returning the session id.
 
@@ -1473,12 +1488,7 @@ class AcpExecutor(Executor):
         if self._session_id is not None:
             return self._session_id
 
-        params: _AcpJsonObject = {
-            "cwd": self._cwd,
-            # ACP requires this field even with no per-session MCP servers; the
-            # helper returns [] when Omnigent MCP is disabled.
-            "mcpServers": self._session_mcp_servers(),
-        }
+        params = self._session_new_params()
         client_id: str | None = None
         if self._config.session_id_mode == "client":
             client_id = secrets.token_urlsafe(16)
@@ -2115,6 +2125,58 @@ class AcpExecutor(Executor):
         )
         return "\n".join(lines)
 
+    def _build_prompt_blocks(
+        self, messages: Sequence[Message], system_prompt: str
+    ) -> list[_AcpJsonObject]:
+        """Build the turn's prompt, with system prompt and history on a fresh session."""
+        # A fresh ACP session holds no prior context. Captured before the latch
+        # flips so we know whether to replay history into this turn.
+        fresh_session = not self._system_prompt_sent
+
+        user_text = ""
+        image_blocks: list[_AcpJsonObject] = []
+        latest_user_idx: int | None = None
+        for idx in range(len(messages) - 1, -1, -1):
+            msg = messages[idx]
+            role = msg.get("role", "") if isinstance(msg, dict) else ""
+            if role == "user":
+                latest_user_idx = idx
+                content = msg.get("content", "") if isinstance(msg, dict) else ""
+                if isinstance(content, str):
+                    user_text = content
+                elif isinstance(content, list):
+                    if self._image_supported:
+                        image_blocks = self._image_blocks_from_content(content)
+                    user_text = self._text_from_blocks(
+                        content, emit_image_marker=not self._image_supported
+                    )
+                break
+
+        # On a fresh session, replay prior conversation so a subprocess restart
+        # (after the agent process exits) or a session reset doesn't drop the
+        # thread. A ``/model`` switch no longer respawns — it reconfigures the
+        # live session (see ``_apply_model_override``) — so it never reaches here.
+        if fresh_session and latest_user_idx is not None and latest_user_idx > 0:
+            history_prefix = self._history_prefix(messages[:latest_user_idx])
+            user_text = f"{history_prefix}\n\nuser: {user_text}" if user_text else history_prefix
+
+        # ACP has no system-prompt field. When inject_system_prompt is enabled
+        # (the default), fold the Omnigent system prompt into the first turn so
+        # the agent's model sees the spec instructions. When disabled (e.g. for
+        # Pi forks like omp that fully own their own system prompt), skip the
+        # injection to avoid prepending text that confuses the agent's internal
+        # Claude model into emitting XML tool-call fragments (#4917).
+        if fresh_session:
+            if system_prompt and self._config.inject_system_prompt:
+                user_text = f"{system_prompt}\n\n{user_text}" if user_text else system_prompt
+            self._system_prompt_sent = True
+
+        prompt_blocks: list[_AcpJsonObject] = []
+        if user_text or not image_blocks:
+            prompt_blocks.append({"type": "text", "text": user_text})
+        prompt_blocks.extend(image_blocks)
+        return prompt_blocks
+
     # ------------------------------------------------------------------
     # Executor interface
     # ------------------------------------------------------------------
@@ -2544,7 +2606,7 @@ class AcpExecutor(Executor):
             {
                 "sessionId": session_id,
                 "configId": self._model_config_option_id or _CONFIG_OPTION_MODEL,
-                "value": model,
+                **self._config_option_value(model),
             },
         )
         if "error" in response:
@@ -2582,6 +2644,10 @@ class AcpExecutor(Executor):
         logger.info(
             "acp[%s] model set to %s (transcript kept)", self._config.name, self._active_model
         )
+
+    def _config_option_value(self, value: str) -> _AcpJsonObject:
+        """The ``session/set_config_option`` fields that carry a select value."""
+        return {"value": value}
 
     def _default_model(self) -> str | None:
         """The model a turn without a pick runs on.
@@ -2645,6 +2711,31 @@ class AcpExecutor(Executor):
             model,
             _AGENT_METHOD_SET_MODEL,
         )
+
+    async def _select_turn_model(self, session_id: str, model: str | None) -> ExecutorError | None:
+        """Apply the turn's model; an error is returned only for a curated agent."""
+        try:
+            await self._apply_model_override(session_id, model)
+        except Exception as exc:  # noqa: BLE001
+            if self._config.available_models:
+                if not isinstance(exc, _AcpModelSwitchError):
+                    # A transport failure leaves the actual selection uncertain.
+                    self._active_model = None
+                return ExecutorError(
+                    message=f"ACP model selection failed: {describe_exception(exc)}. "
+                    "No prompt was sent; retry or select another configured model.",
+                    retryable=True,
+                    preserve_session=(
+                        isinstance(exc, (_AcpModelSwitchError, TimeoutError))
+                        and self._proc is not None
+                        and self._proc.returncode is None
+                        and self._reader_task is not None
+                        and not self._reader_task.done()
+                    ),
+                )
+            self._model_switch_supported = False
+            logger.warning("acp[%s] model switch failed: %s", self._config.name, exc)
+        return None
 
     async def _drain_stale_queue(self) -> None:
         """Drain items queued before the next prompt without losing what they carry.
@@ -2716,77 +2807,14 @@ class AcpExecutor(Executor):
         if not self._system_prompt_sent:
             # The agent may report its live model just after session/new.
             self._initial_model = self._active_model
-        try:
-            await self._apply_model_override(session_id, requested_model)
-        except Exception as exc:  # noqa: BLE001
-            if self._config.available_models:
-                if not isinstance(exc, _AcpModelSwitchError):
-                    # A transport failure leaves the actual selection uncertain.
-                    self._active_model = None
-                yield ExecutorError(
-                    message=f"ACP model selection failed: {describe_exception(exc)}. "
-                    "No prompt was sent; retry or select another configured model.",
-                    retryable=True,
-                    preserve_session=(
-                        isinstance(exc, (_AcpModelSwitchError, TimeoutError))
-                        and self._proc is not None
-                        and self._proc.returncode is None
-                        and self._reader_task is not None
-                        and not self._reader_task.done()
-                    ),
-                )
-                return
-            self._model_switch_supported = False
-            logger.warning("acp[%s] model switch failed: %s", self._config.name, exc)
+        model_error = await self._select_turn_model(session_id, requested_model)
+        if model_error is not None:
+            yield model_error
+            return
 
-        # A fresh ACP session holds no prior context. Captured before the latch
-        # flips so we know whether to replay history into this turn.
-        fresh_session = not self._system_prompt_sent
-
-        user_text = ""
-        image_blocks: list[_AcpJsonObject] = []
-        latest_user_idx: int | None = None
         candidate_id = messages[-1].get("input_item_id") if messages else None
         input_item_id = candidate_id if isinstance(candidate_id, str) else None
-        for idx in range(len(messages) - 1, -1, -1):
-            msg = messages[idx]
-            role = msg.get("role", "") if isinstance(msg, dict) else ""
-            if role == "user":
-                latest_user_idx = idx
-                content = msg.get("content", "") if isinstance(msg, dict) else ""
-                if isinstance(content, str):
-                    user_text = content
-                elif isinstance(content, list):
-                    if self._image_supported:
-                        image_blocks = self._image_blocks_from_content(content)
-                    user_text = self._text_from_blocks(
-                        content, emit_image_marker=not self._image_supported
-                    )
-                break
-
-        # On a fresh session, replay prior conversation so a subprocess restart
-        # (after the agent process exits) or a session reset doesn't drop the
-        # thread. A ``/model`` switch no longer respawns — it reconfigures the
-        # live session (see ``_apply_model_override``) — so it never reaches here.
-        if fresh_session and latest_user_idx is not None and latest_user_idx > 0:
-            history_prefix = self._history_prefix(messages[:latest_user_idx])
-            user_text = f"{history_prefix}\n\nuser: {user_text}" if user_text else history_prefix
-
-        # ACP has no system-prompt field. When inject_system_prompt is enabled
-        # (the default), fold the Omnigent system prompt into the first turn so
-        # the agent's model sees the spec instructions. When disabled (e.g. for
-        # Pi forks like omp that fully own their own system prompt), skip the
-        # injection to avoid prepending text that confuses the agent's internal
-        # Claude model into emitting XML tool-call fragments (#4917).
-        if fresh_session:
-            if system_prompt and self._config.inject_system_prompt:
-                user_text = f"{system_prompt}\n\n{user_text}" if user_text else system_prompt
-            self._system_prompt_sent = True
-
-        prompt_blocks: list[_AcpJsonObject] = []
-        if user_text or not image_blocks:
-            prompt_blocks.append({"type": "text", "text": user_text})
-        prompt_blocks.extend(image_blocks)
+        prompt_blocks = self._build_prompt_blocks(messages, system_prompt)
 
         # Drain stale items from a prior turn, plus anything the switch above queued.
         await self._drain_stale_queue()

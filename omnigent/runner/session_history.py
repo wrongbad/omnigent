@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Collection, Coroutine
 from typing import Any, Protocol, cast
 
 import httpx
@@ -68,6 +68,7 @@ def build_session_history(
     _session_histories: dict[str, list[_JsonObject]],
     _session_spec_cache: dict[str, _SpecEntry | None],
     server_client: httpx.AsyncClient,
+    _background_ids: Callable[[str], Collection[str]] = lambda _conv_id: (),
 ) -> SessionHistory:
     """Build the session-history helpers over the runner app's session state.
 
@@ -393,7 +394,8 @@ def build_session_history(
     def _append_cancellation_items(conv_id: str) -> None:
         history = _session_histories.get(conv_id, [])
 
-        call_ids_with_output: set[str] = set()
+        # A call the agent still runs in the background outlives the stopped turn.
+        call_ids_with_output: set[str] = set(_background_ids(conv_id))
         dangling_calls: list[_JsonObject] = []
         for item in history:
             itype = item.get("type")

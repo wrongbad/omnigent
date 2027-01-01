@@ -33,6 +33,7 @@ Env vars read at startup:
   Names only — unset means no scrubbing.
 - ``HARNESS_ACP_SESSION_ID_MODE``: ``server`` (default) or ``client``.
 - ``HARNESS_ACP_SEND_MODEL``: ``"1"`` to send the model in ``session/new``.
+- ``HARNESS_ACP_PROTOCOL_VERSION``: ACP major version, ``1`` (default) or ``2``.
 - ``HARNESS_ACP_OMNIGENT_MCP``: ``"0"`` to disable Omnigent's MCP relay;
   ``session/new`` still receives an empty ``mcpServers`` array.
 - ``HARNESS_ACP_OS_ENV``: JSON-encoded :class:`OSEnvSpec`. When unset, falls
@@ -63,6 +64,7 @@ from fastapi import FastAPI
 from omnigent.cli_invocation import cli_invocation
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
+from omnigent.inner.acp_v2_executor import AcpV2Executor
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
@@ -80,6 +82,7 @@ _ENV_SESSION_ID_MODE = "HARNESS_ACP_SESSION_ID_MODE"
 _ENV_SEND_MODEL = "HARNESS_ACP_SEND_MODEL"
 _ENV_OMNIGENT_MCP = "HARNESS_ACP_OMNIGENT_MCP"
 _ENV_INJECT_SYSTEM_PROMPT = "HARNESS_ACP_INJECT_SYSTEM_PROMPT"
+_ENV_PROTOCOL_VERSION = "HARNESS_ACP_PROTOCOL_VERSION"
 _ENV_CWD = "HARNESS_ACP_CWD"
 _ENV_OS_ENV = "HARNESS_ACP_OS_ENV"
 _ENV_ENV_PASSTHROUGH = "HARNESS_ACP_ENV_PASSTHROUGH"
@@ -154,8 +157,10 @@ def _build_acp_executor(extension: AcpExtension = NO_ACP_EXTENSION) -> Executor:
         env_unset=_csv_names(_ENV_ENV_UNSET),
         permission_mode=permission_mode,
         inject_system_prompt=inject_system_prompt,
+        protocol_version=int(os.environ.get(_ENV_PROTOCOL_VERSION) or 1),
     )
-    return AcpExecutor(config=config, cwd=cwd, os_env=_resolve_os_env(), extension=extension)
+    executor_class = AcpV2Executor if config.protocol_version == 2 else AcpExecutor
+    return executor_class(config=config, cwd=cwd, os_env=_resolve_os_env(), extension=extension)
 
 
 def create_app(extension: AcpExtension = NO_ACP_EXTENSION) -> FastAPI:

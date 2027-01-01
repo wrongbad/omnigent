@@ -701,6 +701,8 @@ export interface SessionBackgroundTasksEvent {
   conversationId: string;
   backgroundTaskCount: number;
   backgroundTasks: BackgroundTaskInfo[];
+  /** Whether the agent takes messages while it works. */
+  concurrentPrompts: boolean;
 }
 
 /**

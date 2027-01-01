@@ -1701,7 +1701,7 @@ function SideChatComposer({
         child.status,
         child.sessionStatus,
         useChatStore.getState().queuedMessages,
-        readAlwaysSteer() && !queue,
+        (child.concurrentPrompts || readAlwaysSteer()) && !queue,
         // A codex /side command posts now even mid-turn, as the full-screen composer does.
         gridCell && usesNativeSideChatFork(harness) && isSideChatCommand(message.trim()),
         holdsInitialDraft(child),
@@ -1752,7 +1752,9 @@ function SideChatComposer({
       event.preventDefault();
       // An open "@" menu keeps its draft unsent, so the queue waits with it.
       if (settingsSavePending() || mentionMenuOpen) return;
-      if (canSend && busy && readAlwaysSteer()) {
+      const agentTakesMessagesMidTurn =
+        conversationRegistry.peek(childId)?.getState().concurrentPrompts === true;
+      if (canSend && busy && (agentTakesMessagesMidTurn || readAlwaysSteer())) {
         submit({ queue: true });
         return;
       }

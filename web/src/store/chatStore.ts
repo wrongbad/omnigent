@@ -948,6 +948,11 @@ export interface ConversationState {
    */
   backgroundTasks: BackgroundTaskInfo[];
   /**
+   * Whether the agent takes messages while it works. A message sent mid-turn
+   * then goes out at once instead of waiting in the queue.
+   */
+  concurrentPrompts: boolean;
+  /**
    * Background agents a finished claude-native turn left running, while
    * `sessionStatus` is `waiting`. The turn is over, so the composer sends right
    * away; the working indicator names these instead of shimmering. Empty
@@ -2777,6 +2782,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   sessionStatus: "idle",
   backgroundTaskCount: 0,
   backgroundTasks: [],
+  concurrentPrompts: false,
   backgroundAgents: [],
   blockedOn: null,
   streamShowsRunning: false,
@@ -7305,6 +7311,7 @@ async function bindStream(
         // the snapshot (server keeps it sticky past the trailing PTY `idle`).
         backgroundTaskCount: session.backgroundTaskCount ?? 0,
         backgroundTasks: session.backgroundTasks ?? [],
+        concurrentPrompts: session.concurrentPrompts ?? false,
         backgroundAgents: snapshotBackgroundAgents(session),
         blockedOn: null,
         // This conversation's own effective effort, which is what a warm switch
@@ -7590,6 +7597,7 @@ function reconnectStatusPatch(
   // returns to "N background tasks still running" rather than vanishing on reconnect.
   patch.backgroundTaskCount = session.backgroundTaskCount ?? 0;
   patch.backgroundTasks = session.backgroundTasks ?? [];
+  patch.concurrentPrompts = session.concurrentPrompts ?? false;
   patch.backgroundAgents = snapshotBackgroundAgents(session);
   if (session.contextWindow != null) patch.contextWindow = session.contextWindow;
   if (session.lastTotalTokens != null) patch.tokensUsed = session.lastTotalTokens;
@@ -11093,14 +11101,21 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // cannot paint Plan mode onto the newly-opened conversation.
       applyToNamedConversation(event.conversationId, { codexPlanMode: event.mode === "plan" });
       return;
-    case "session_background_tasks":
+    case "session_background_tasks": {
       // Tasks that changed between turns (codex-native background terminals).
       // The count is authoritative, as on a `session.status` edge.
+      const tookMessages = setterForState(event.conversationId)?.concurrentPrompts;
       applyToNamedConversation(event.conversationId, {
         backgroundTaskCount: event.backgroundTaskCount,
         backgroundTasks: event.backgroundTasks,
+        concurrentPrompts: event.concurrentPrompts,
       });
+      // Messages queued while the agent was still starting need not wait for its turn.
+      if (event.concurrentPrompts && tookMessages === false) {
+        useChatStore.getState().steerAllQueuedMessages(event.conversationId);
+      }
       return;
+    }
     case "session_codex_approval_mode":
       // A Codex approval switch made in the web picker or the native TUI's
       // /permissions popup; the server has confirmed it's the live mode.

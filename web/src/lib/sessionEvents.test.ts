@@ -1691,6 +1691,7 @@ describe("session.background_tasks (FLAT envelope)", () => {
       conversation_id: "conv_abc",
       background_task_count: 1,
       background_tasks: [{ id: "proc_0", command: "npm run dev" }],
+      concurrent_prompts: true,
     });
     expect(events).toEqual([
       {
@@ -1698,6 +1699,7 @@ describe("session.background_tasks (FLAT envelope)", () => {
         conversationId: "conv_abc",
         backgroundTaskCount: 1,
         backgroundTasks: [{ id: "proc_0", command: "npm run dev" }],
+        concurrentPrompts: true,
       } satisfies SessionBackgroundTasksEvent,
     ]);
   });

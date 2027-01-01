@@ -1240,6 +1240,12 @@ class HarnessApp:
             response_model=None,
         )
         router.add_api_route(
+            "/sessions/{conversation_id}/activity",
+            self._get_session_activity,
+            methods=["GET"],
+            response_model=None,
+        )
+        router.add_api_route(
             "/sessions/{conversation_id}/mcp-status",
             self._get_live_mcp_status,
             methods=["GET"],
@@ -1252,6 +1258,26 @@ class HarnessApp:
             response_model=None,
         )
         return router
+
+    def session_activity(self, session_id: str) -> AsyncIterator[HarnessStreamEvent] | None:
+        """Stream what the agent does with no turn open, or ``None`` if it does nothing then."""
+        return None
+
+    async def _get_session_activity(self, conversation_id: str, request: Request) -> Response:
+        """Handle ``GET /v1/sessions/{conversation_id}/activity`` as an SSE stream."""
+        denied = self._check_auth(request)
+        if denied is not None:
+            return denied
+        self._check_conversation_id(request, conversation_id)
+        activity = self.session_activity(conversation_id)
+        if activity is None:
+            return Response(status_code=status.HTTP_404_NOT_FOUND)
+
+        async def frames() -> AsyncIterator[bytes]:
+            async for event in activity:
+                yield _format_sse_event(event)
+
+        return StreamingResponse(frames(), media_type="text/event-stream")
 
     def _live_mcp_request_error(self, request: Request, conversation_id: str) -> Response | None:
         """Authorize a live-MCP request; refuse one this harness cannot answer."""

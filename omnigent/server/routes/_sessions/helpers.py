@@ -326,6 +326,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_background_task_count_cache,
     _session_background_tasks_cache,
     _session_blocked_on_cache,
+    _session_concurrent_prompts_cache,
     _session_error_label_intake,
     _session_error_label_locks,
     _session_forwarded_input_ids,
@@ -1787,7 +1788,10 @@ def _store_background_task_tally(
 
 
 def _set_background_tasks(
-    session_id: str, count: int, tasks: list[BackgroundTaskInfo] | None
+    session_id: str,
+    count: int,
+    tasks: list[BackgroundTaskInfo] | None,
+    concurrent_prompts: bool = False,
 ) -> None:
     """
     Record and publish background tasks a runner listed between turns.
@@ -1797,13 +1801,19 @@ def _set_background_tasks(
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
     :param count: Background tasks still running, e.g. ``1``; ``0`` clears them.
     :param tasks: Detail for each counted task, e.g. its command.
+    :param concurrent_prompts: Whether the agent takes messages at any time.
     """
     _store_background_task_tally(session_id, count, tasks)
+    if concurrent_prompts:
+        _session_concurrent_prompts_cache[session_id] = True
+    else:
+        _session_concurrent_prompts_cache.pop(session_id, None)
     event = SessionBackgroundTasksEvent(
         type="session.background_tasks",
         conversation_id=session_id,
         background_task_count=count,
         background_tasks=(tasks or []) if count > 0 else [],
+        concurrent_prompts=concurrent_prompts,
     )
     session_stream.publish(session_id, event.model_dump())
 

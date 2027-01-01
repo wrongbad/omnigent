@@ -300,6 +300,13 @@ def test_spec_version_1_bundled_agent_reaches_spawn_env(
             "env_passthrough": ["XAI_API_KEY"],
             "expected_env_passthrough": "XAI_API_KEY",
         },
+        # Agent that speaks ACP v2
+        {
+            "name": "V2Agent",
+            "command": "v2-agent",
+            "protocol_version": 2,
+            "expected_protocol_version": "2",
+        },
         # Agent with model only
         {
             "name": "TestAgent",
@@ -327,7 +334,14 @@ def test_embedded_agent_round_trip_preserves_all_fields(
         "command": agent_fields["command"],
     }
     # Add optional fields that were declared
-    for field in ("model", "session_id_mode", "send_model", "omnigent_mcp", "env_passthrough"):
+    for field in (
+        "model",
+        "session_id_mode",
+        "send_model",
+        "omnigent_mcp",
+        "env_passthrough",
+        "protocol_version",
+    ):
         if field in agent_fields:
             agent_dict[field] = agent_fields[field]
 
@@ -354,6 +368,9 @@ def test_embedded_agent_round_trip_preserves_all_fields(
     if "expected_omnigent_mcp" in agent_fields:
         expected_mcp = "1" if agent_fields["expected_omnigent_mcp"] else "0"
         assert env["HARNESS_ACP_OMNIGENT_MCP"] == expected_mcp
+
+    # protocol_version preservation; v1 stays unset
+    assert env.get("HARNESS_ACP_PROTOCOL_VERSION") == agent_fields.get("expected_protocol_version")
 
     # model preservation
     if "expected_model" in agent_fields:

@@ -677,6 +677,8 @@ class HarnessProcessManager:
         # and the idle reaper skips any conversation present here so an
         # actively-streaming turn is never reaped mid-flight.
         self._in_flight_response_ids: dict[str, str] = {}
+        # Conversations whose agent has work running outside a turn; not reaped either.
+        self._background_work: set[str] = set()
         # Per-conversation spawn lock — see §Process management:
         # Spawn lock. The lock guards the lazy-init window in
         # ``get_client``; uncontested after the first spawn for a
@@ -1239,6 +1241,13 @@ class HarnessProcessManager:
         """
         self._in_flight_response_ids.pop(conversation_id, None)
 
+    def set_background_work(self, conversation_id: str, running: bool) -> None:
+        """Keep an idle conversation's harness alive while its agent has work running."""
+        if running:
+            self._background_work.add(conversation_id)
+        else:
+            self._background_work.discard(conversation_id)
+
     async def release(
         self,
         conversation_id: str,
@@ -1308,6 +1317,7 @@ class HarnessProcessManager:
                         current is None
                         or current.last_used_at > only_if_idle_cutoff
                         or conversation_id in self._in_flight_response_ids
+                        or conversation_id in self._background_work
                     ):
                         _logger.info(
                             "skipping idle reap for conversation %s: entry became "
@@ -1320,6 +1330,7 @@ class HarnessProcessManager:
                 )
                 entry = self._entries.pop(conversation_id, None)
                 self._in_flight_response_ids.pop(conversation_id, None)
+                self._background_work.discard(conversation_id)
                 # NOTE: ``_spawn_locks[conversation_id]`` intentionally
                 # NOT popped — see this method's docstring for the
                 # per-conv lock-identity invariant rationale.
@@ -1724,7 +1735,7 @@ class HarnessProcessManager:
                 for conv_id, entry in self._entries.items():
                     if entry.last_used_at > cutoff:
                         continue
-                    if conv_id in self._in_flight_response_ids:
+                    if conv_id in self._in_flight_response_ids or conv_id in self._background_work:
                         continue
                     stale.append(conv_id)
             for conv_id in stale:

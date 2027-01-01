@@ -4392,6 +4392,7 @@ def register_events_routes(
                     session_id,
                     raw_count,
                     _parse_background_tasks(body.data.get("background_tasks")),
+                    body.data.get("concurrent_prompts") is True,
                 )
             return {"queued": False}
         if body.type == _EXTERNAL_COMPACTION_STATUS_TYPE:

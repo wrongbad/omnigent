@@ -1568,7 +1568,7 @@ function AppShellImpl() {
             chat.status,
             chat.sessionStatus,
             chat.queuedMessages,
-            readAlwaysSteer(),
+            chat.concurrentPrompts || readAlwaysSteer(),
             false,
             holdsInitialDraft(chat),
           )

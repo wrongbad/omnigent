@@ -2939,7 +2939,7 @@ async def test_executor_adapter_forwards_model_override_to_config() -> None:
     assert captured["model"] == "openai/gpt-5.4-mini"
 
 
-class _AcceptingInjectionExecutor:
+class _AcceptingInjectionExecutor(Executor):
     """Inner executor stub whose enqueue_session_message always accepts."""
 
     def __init__(self, *, multimodal: bool = False) -> None:
@@ -3484,7 +3484,7 @@ async def test_codex_shell_requires_authorization_for_each_delivery(
         assert read_bridge_state(tmp_path) == bridge
 
 
-class _ScriptedInjectionExecutor:
+class _ScriptedInjectionExecutor(Executor):
     """Inner executor stub whose enqueue_session_message returns or raises a scripted outcome."""
 
     def __init__(self, outcome: bool | BaseException) -> None:
@@ -5278,3 +5278,108 @@ async def test_live_mcp_routes_reach_only_an_executor_that_reports_them() -> Non
             await client.post(reconnect_path, json={"name": "docs"}),
         ):
             assert (resp.status_code, resp.json()["error"]) == (404, "unsupported")
+
+
+class _BetweenTurnsExecutor(Executor):
+    """An agent that takes messages at any time, and finishes a job with no turn open."""
+
+    def __init__(self) -> None:
+        self.turn_messages: list[list[dict[str, Any]]] = []
+        self.delivering: list[str] = []
+        self.accept: dict[str, asyncio.Event] = {"held": asyncio.Event(), "next": asyncio.Event()}
+
+    def runs_between_turns(self) -> bool:
+        return True
+
+    async def run_turn(
+        self, messages: Any, tools: Any, system_prompt: str, config: Any = None
+    ) -> AsyncIterator[Any]:
+        from omnigent.inner.executor import SessionActivity
+
+        self.turn_messages.append(messages)
+        yield SessionActivity(background_tasks=[{"id": "call_job", "type": "shell"}])
+        yield TurnComplete(response="")
+
+    async def enqueue_session_message(self, session_key: str, content: Any) -> bool:
+        self.delivering.append(content)
+        await self.accept[content].wait()
+        return True
+
+    async def session_activity(self) -> AsyncIterator[Any]:
+        from omnigent.inner.executor import SessionActivity, ToolCallComplete, ToolCallStatus
+
+        yield ToolCallComplete(
+            name="shell",
+            status=ToolCallStatus.SUCCESS,
+            result="built",
+            metadata={"call_id": "call_job"},
+        )
+        yield SessionActivity(background_tasks=[], needs_turn=True)
+
+
+def _sse_events(text: str) -> list[dict[str, Any]]:
+    return [
+        json.loads(line[len("data:") :]) for line in text.splitlines() if line.startswith("data:")
+    ]
+
+
+async def test_agent_that_works_between_turns_reports_it_and_is_joined() -> None:
+    """Its late output arrives with no turn open, and the turn it needs brings no message."""
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    executor = _BetweenTurnsExecutor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="conv_live_mcp")
+    activity_path = "/v1/sessions/conv_live_mcp/activity"
+    async with _live_mcp_client(adapter) as client:
+        assert (await client.get(activity_path)).status_code == 404
+        turn = await client.post(
+            "/v1/sessions/conv_live_mcp/events",
+            json={"type": "message", "role": "user", "model": "m", "content": []},
+        )
+        assert executor.turn_messages == [[]]
+        [report] = [
+            event
+            for event in _sse_events(turn.text)
+            if event.get("type") == "harness.session_activity"
+        ]
+        assert report["background_tasks"][0]["id"] == "call_job"
+
+        output, finished = _sse_events((await client.get(activity_path)).text)
+    assert output["item"]["type"] == "function_call_output"
+    assert (output["item"]["call_id"], output["item"]["output"]) == ("call_job", "built")
+    assert (finished["background_tasks"], finished["needs_turn"]) == ([], True)
+
+
+async def test_activity_is_absent_for_an_executor_that_works_only_in_turns() -> None:
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    adapter = ExecutorAdapter(executor_factory=_LiveMcpExecutor, session_key="conv_live_mcp")
+    async with _live_mcp_client(adapter) as client:
+        adapter._ensure_executor()
+        assert (await client.get("/v1/sessions/conv_live_mcp/activity")).status_code == 404
+
+
+async def test_held_message_does_not_delay_the_next_one() -> None:
+    """Each message is reported consumed when the agent takes that one."""
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    executor = _BetweenTurnsExecutor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
+    emitted: asyncio.Queue[Any] = asyncio.Queue()
+    ctx = TurnContext("resp", emitted, asyncio.Event(), session_id="sk")
+    ctx.next_injection = AsyncMock(  # type: ignore[method-assign]
+        side_effect=[
+            CreateResponseRequest(model="m", input=text, injection_id=f"inj_{text}")
+            for text in ("held", "next")
+        ]
+        + [asyncio.CancelledError()]
+    )
+    deliveries: set[asyncio.Task[None]] = set()
+    with contextlib.suppress(asyncio.CancelledError):
+        await adapter._forward_injections(ctx, executor, deliveries)
+    for text in ("next", "held"):
+        executor.accept[text].set()
+        assert (await asyncio.wait_for(emitted.get(), 5)).injection_id == f"inj_{text}"
+    assert executor.delivering == ["held", "next"]

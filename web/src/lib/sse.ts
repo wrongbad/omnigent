@@ -737,6 +737,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       conversationId,
       backgroundTaskCount,
       backgroundTasks: parseBackgroundTasks(data.background_tasks) ?? [],
+      concurrentPrompts: data.concurrent_prompts === true,
     } satisfies SessionBackgroundTasksEvent;
   }
   if (eventType === "session.codex_approval_mode") {

@@ -14,7 +14,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any
 from urllib.parse import quote
 
 import httpx
@@ -40,7 +41,7 @@ class BackgroundWorkReporter:
         """
         self._post = post
         # Newest value per session, with when it was decided in epoch nanoseconds.
-        self._wanted: dict[str, tuple[bool, int]] = {}
+        self._wanted: dict[str, tuple[dict[str, Any], int]] = {}  # type: ignore[explicit-any]
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._disabled = False
         # Bumped on reconnect: an answer to a request sent before it is stale.
@@ -52,17 +53,26 @@ class BackgroundWorkReporter:
         self._generation += 1
         self._disabled = False
 
-    def report(self, session_id: str, running: bool) -> None:
+    def report(
+        self,
+        session_id: str,
+        running: bool,
+        details: Mapping[str, Any] | None = None,  # type: ignore[explicit-any]
+    ) -> None:
         """
         Send *running* for *session_id*; call on the runner's event loop.
 
         :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
         :param running: Whether the session's work outlives its ended turn.
+        :param details: More event data to send with the flag, such as the running tasks.
         """
         if self._disabled:
             return
         self._last_reported_at = max(time.time_ns(), self._last_reported_at + 1)
-        self._wanted[session_id] = (running, self._last_reported_at)
+        self._wanted[session_id] = (
+            {"running": running, **(details or {})},
+            self._last_reported_at,
+        )
         if session_id not in self._tasks:
             self._tasks[session_id] = asyncio.get_running_loop().create_task(
                 self._send_newest(session_id)
@@ -70,23 +80,23 @@ class BackgroundWorkReporter:
 
     async def _send_newest(self, session_id: str) -> None:
         # The acknowledged value, with the connection generation it was sent on.
-        sent: tuple[bool, int] | None = None
+        sent: tuple[dict[str, Any], int] | None = None  # type: ignore[explicit-any]
         delay = _RETRY_INITIAL_S
         try:
             while not self._disabled:
                 wanted = self._wanted.get(session_id)
                 if wanted is None:
                     return
-                running, reported_at = wanted
+                data, reported_at = wanted
                 # A reconnect's resync must reach the new connection's server.
-                if sent == (running, self._generation):
+                if sent == (data, self._generation):
                     return
                 generation = self._generation
-                outcome = await self._send(session_id, running, reported_at)
+                outcome = await self._send(session_id, data, reported_at)
                 if outcome == "rejected":
                     return
                 if outcome == "acknowledged":
-                    sent = (running, generation)
+                    sent = (data, generation)
                     delay = _RETRY_INITIAL_S
                     continue
                 # A failed request may still have reached the server, so its value is unknown.
@@ -97,17 +107,19 @@ class BackgroundWorkReporter:
             self._tasks.pop(session_id, None)
             self._wanted.pop(session_id, None)
 
-    async def _send(self, session_id: str, running: bool, reported_at: int) -> str:
+    async def _send(
+        self,
+        session_id: str,
+        data: Mapping[str, Any],  # type: ignore[explicit-any]
+        reported_at: int,
+    ) -> str:
         """Send one event; ``"acknowledged"``, ``"retry"`` or ``"rejected"``."""
         generation = self._generation
         try:
             response = await asyncio.wait_for(
                 self._post(
                     f"/v1/sessions/{quote(session_id, safe='')}/events",
-                    json={
-                        "type": EVENT_TYPE,
-                        "data": {"running": running, "reported_at": reported_at},
-                    },
+                    json={"type": EVENT_TYPE, "data": {**data, "reported_at": reported_at}},
                 ),
                 timeout=_REQUEST_TIMEOUT_S,
             )

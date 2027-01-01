@@ -343,6 +343,16 @@ class AcpV2Executor(AcpExecutor):
                 logger.warning("Could not persist ACP session ID", exc_info=True)
         return self._resume_id
 
+    async def list_models(self) -> list[dict[str, object]]:
+        models = await super().list_models()
+        # Lets the agent discard a session that was opened only to ask.
+        with contextlib.suppress(Exception):
+            await self._rpc("session/close", {"sessionId": self._session_id}, timeout=5)
+        return models
+
+    async def _drain_stale_queue(self) -> None:
+        """Nothing goes stale: the pump applies each message as it arrives."""
+
     def _session_new_params(self) -> _AcpJsonObject:
         params: _AcpJsonObject = {"cwd": self._cwd}
         if self._mcp_supported:

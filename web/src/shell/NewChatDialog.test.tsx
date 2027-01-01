@@ -5319,6 +5319,72 @@ describe("NewChatLandingScreen", () => {
     }
   });
 
+  describe("with a configured ACP agent", () => {
+    const acpModels = [
+      { id: "work/big", displayName: "Big", isDefault: true },
+      { id: "work/small", displayName: "Small" },
+    ];
+    const renderAcpLanding = (result: Partial<ReturnType<typeof useHostModelOptions>>) => {
+      mockAgents([testAgent("a_acp", "akin", { display_name: "Akin", harness: "acp:akin" })]);
+      mockModelQueries((harness) => (harness === "acp:akin" ? result : DISABLED_QUERY_RESULT));
+      authenticatedFetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "conv_acp" }),
+      } as Response);
+      return renderLanding();
+    };
+    const offered = { ...SUCCESS_QUERY_STATE, data: acpModels } as Partial<
+      ReturnType<typeof useHostModelOptions>
+    >;
+
+    it("starts the chat with a model the agent lists, and remembers it", async () => {
+      const { unmount } = renderAcpLanding(offered);
+      const picker = () => screen.getByTestId("new-chat-landing-agent-select");
+      expect(picker()).toHaveTextContent("Big");
+      openAgentModels("a_acp");
+      pickPrimaryOption("model", "Small");
+      closeMenu();
+      unmount();
+      resetLandingDraft();
+
+      renderAcpLanding(offered);
+      expect(picker()).toHaveTextContent("Small");
+      const { body } = await submitAndReadBody();
+      expect(body.model_override).toBe("work/small");
+      // Each lookup starts the agent, so the open page must not repeat it.
+      expect(useHostModelOptionsMock).toHaveBeenLastCalledWith("host_1", "acp:akin", true, {
+        poll: false,
+      });
+    });
+
+    it("names the model even when the default row is picked", async () => {
+      renderAcpLanding(offered);
+      openAgentModels("a_acp");
+      pickPrimaryOption("model", "Big");
+      closeMenu();
+      const { body } = await submitAndReadBody();
+      expect(body.model_override).toBe("work/big");
+    });
+
+    it("sends no model when the agent's list is unavailable", async () => {
+      localStorage.setItem(
+        HARNESS_OPTIONS_KEY,
+        JSON.stringify({ "acp:akin": { model: "work/small" } }),
+      );
+      renderAcpLanding({
+        ...SUCCESS_QUERY_STATE,
+        status: "error",
+        isError: true,
+        isSuccess: false,
+        data: undefined,
+        error: new Error("unsupported"),
+      } as Partial<ReturnType<typeof useHostModelOptions>>);
+      expect(screen.queryByText("Models unavailable")).toBeNull();
+      const { body } = await submitAndReadBody();
+      expect(body.model_override).toBeUndefined();
+    });
+  });
+
   it.each([
     { label: "High", effort: "high" },
     { label: "Default", effort: undefined },

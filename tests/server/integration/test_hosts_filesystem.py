@@ -487,6 +487,26 @@ async def test_host_model_options_probe_failure_returns_bad_gateway(
     assert resp.json() == {"detail": "the codex model probe failed — see the host log"}
 
 
+async def test_host_model_options_keeps_the_acp_agent_id(
+    fs_setup: tuple[
+        FastAPI,
+        HostRegistry,
+        ApplicationCommunicator,
+        dict[str, dict[str, Any]],
+        asyncio.Task[None],
+    ],
+) -> None:
+    """The host is told which configured ACP agent to ask, not just that it is ACP."""
+    app, _reg, _comm, replies, _drain = fs_setup
+    replies["model:acp:synthetic"] = {"status": "ok", "models": [{"id": "big"}]}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get(f"/v1/hosts/{_HOST_ID}/harnesses/acp:synthetic/model-options")
+
+    assert resp.status_code == 200
+    assert resp.json()["models"] == [{"id": "big"}]
+
+
 async def test_host_model_options_reports_probe_error_without_500(
     fs_setup: tuple[
         FastAPI,

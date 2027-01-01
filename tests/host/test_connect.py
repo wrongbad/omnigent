@@ -1131,6 +1131,39 @@ async def test_cursor_model_pickers_share_one_cli_run(
     assert together[0].models == together[1].models == later.models
 
 
+async def test_handle_model_options_asks_the_selected_acp_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each ACP agent is asked by its own id; only a list with models is reused."""
+    from omnigent.inner import acp_model_catalog
+
+    listed: dict[str, list[dict[str, object]]] = {"acp:one": [{"id": "big"}], "acp:two": []}
+    asked: list[str] = []
+
+    async def list_models(harness: str) -> list[dict[str, object]]:
+        asked.append(harness)
+        if harness not in listed:
+            raise ValueError("no such agent")
+        return listed[harness]
+
+    monkeypatch.setattr(acp_model_catalog, "list_acp_agent_models", list_models)
+    host = _make_host_process()
+
+    async def ask(harness: str) -> HostModelOptionsResultFrame:
+        return await host._handle_model_options(
+            HostModelOptionsFrame(request_id="req_acp", harness=harness)
+        )
+
+    assert [(await ask("acp:one")).models for _ in range(2)] == [[{"id": "big"}]] * 2
+    assert [(await ask("acp:two")).models for _ in range(2)] == [[]] * 2
+    assert asked == ["acp:one", "acp:two", "acp:two"]
+    failed = await ask("acp:three")
+    assert (failed.status, failed.error) == (
+        "failed",
+        "could not list this agent's models: no such agent",
+    )
+
+
 async def test_handle_model_options_missing_cursor_cli_is_quiet(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,

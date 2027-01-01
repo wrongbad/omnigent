@@ -2673,6 +2673,15 @@ class AcpExecutor(Executor):
             for model_id, name in self._advertised_models or []
         ]
 
+    async def list_models(self) -> list[dict[str, object]]:
+        """The models the agent offers a new chat, as picker rows, without prompting it."""
+        await self._start_process()
+        await self._ensure_initialized()
+        await self._ensure_session()
+        await self._drain_stale_queue()
+        self._initial_model = self._active_model
+        return self._model_options()
+
     async def _set_model_via_catalog(self, session_id: str, model: str) -> None:
         """Warm-switch the model with ``session/set_model``.
 

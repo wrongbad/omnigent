@@ -359,6 +359,8 @@ export interface Session {
    * the count).
    */
   backgroundTasks?: BackgroundTaskInfo[];
+  /** Whether the agent takes messages while it works. Absent on an older server. */
+  concurrentPrompts?: boolean;
   /**
    * Background agents a finished claude-native turn left running, while
    * {@link status} is ``"waiting"``. Absent otherwise.

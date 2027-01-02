@@ -776,3 +776,25 @@ describe("BackgroundTaskIndicator command previews", () => {
     },
   );
 });
+
+it("stops one foreground tool and waits for the agent's final update", async () => {
+  const api = await import("@/lib/sessionsApi");
+  const cancel = vi.spyOn(api, "cancelSessionTask").mockResolvedValue();
+  setBackground(0);
+  useChatStore.setState({
+    taskControls: [{ handle: "abc", kind: "tool_call", id: "tool", label: "Build" }],
+  });
+  try {
+    render(<BackgroundTaskIndicator />);
+    await userEvent.click(badge(/1 active task/));
+    await userEvent.click(screen.getByRole("button", { name: "Stop Build" }));
+    expect(cancel).toHaveBeenCalledWith("conv-1", "abc");
+    expect(screen.getByRole("button", { name: "Stop Build" })).toBeDisabled();
+    act(() => useChatStore.setState({ taskControls: [] }));
+    expect(screen.queryByTestId("background-task-pill")).toBeNull();
+  } finally {
+    cancel.mockRestore();
+    cleanup();
+    useChatStore.setState({ taskControls: [] });
+  }
+});

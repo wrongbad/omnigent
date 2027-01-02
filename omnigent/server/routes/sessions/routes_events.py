@@ -14,6 +14,7 @@ import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Literal, Never, cast, get_args
+from urllib.parse import quote
 
 import httpx
 from fastapi import (
@@ -24,6 +25,7 @@ from fastapi import (
 )
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
+from pydantic import BaseModel, Field
 from starlette.datastructures import Headers
 from starlette.types import Message, Receive, Scope, Send
 
@@ -1371,6 +1373,12 @@ def _legacy_side_chat_attachment(
     return len(texts) == 1 and side_chat_question_from_text(texts[0]) is not None
 
 
+class CancelTaskRequest(BaseModel):
+    """The handle from a live session.task_controls event."""
+
+    handle: str = Field(min_length=1, max_length=128)
+
+
 def register_events_routes(
     router: APIRouter,
     *,
@@ -1408,6 +1416,34 @@ def register_events_routes(
     """
 
     event_router = APIRouter(route_class=_SessionEventBodyLimitRoute)
+
+    @router.post("/sessions/{session_id}/tasks/cancel", status_code=204)
+    async def cancel_task(request: Request, session_id: str, body: CancelTaskRequest) -> None:
+        """Ask the current harness to stop one task. Completion arrives on the session stream."""
+        await _require_access(
+            _get_user_id(request, auth_provider),
+            session_id,
+            LEVEL_EDIT,
+            permission_store,
+            conversation_store,
+        )
+        client = await _get_runner_client(
+            session_id, runner_router, for_control=True, raise_wrong_replica=True
+        )
+        if client is None:
+            raise OmnigentError("No running agent.", code=ErrorCode.CONFLICT)
+        try:
+            result = await client.post(
+                f"/v1/sessions/{quote(session_id, safe='')}/events",
+                json={"type": "cancel_task", "handle": body.handle},
+                timeout=15,
+            )
+        except httpx.HTTPError as exc:
+            raise OmnigentError(
+                "Cannot reach the agent.", code=ErrorCode.RUNNER_UNAVAILABLE
+            ) from exc
+        if result.status_code != 204:
+            raise OmnigentError("The task could not be cancelled.", code=ErrorCode.CONFLICT)
 
     def _has_bound_runner_authority(
         request: Request | _RunnerEventContext | StartupInputContext, conv: Any
@@ -4392,6 +4428,7 @@ def register_events_routes(
                     session_id,
                     raw_count,
                     _parse_background_tasks(body.data.get("background_tasks")),
+                    body.data.get("concurrent_prompts") is True,
                 )
             return {"queued": False}
         if body.type == _EXTERNAL_COMPACTION_STATUS_TYPE:

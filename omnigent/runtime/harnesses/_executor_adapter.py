@@ -30,8 +30,12 @@ from omnigent.harnesses.codex_native.shell_input import native_shell_authorizati
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.inner.executor import (
     CONVERSATION_ID_EXTRA_KEY,
+    AgentNotice,
+    AgentPlan,
     CompactionComplete,
+    CompactionEnded,
     CompactionStarted,
+    EnqueuedContent,
     Executor,
     ExecutorConfig,
     ExecutorError,
@@ -44,9 +48,11 @@ from omnigent.inner.executor import (
     Message,
     ModelOptionsReported,
     ReasoningChunk,
+    SessionActivity,
     SubAgentCompleted,
     SubAgentStarted,
     SubAgentToolCall,
+    TaskControls,
     TextChunk,
     ToolCallComplete,
     ToolCallRequest,
@@ -70,6 +76,7 @@ from omnigent.server.schemas import (
     CreateResponseRequest,
     ElicitationRequestParams,
     ElicitationResult,
+    HarnessStreamEvent,
     InjectionConsumedEvent,
     OutputItemDoneEvent,
     OutputTextDeltaEvent,
@@ -285,6 +292,9 @@ class ExecutorAdapter(HarnessApp):
             preserve_content_blocks=executor.preserves_message_content_blocks(),
             preserve_empty_initiating_message=executor.preserves_empty_initiating_message(),
         )
+        if request.input == [] and executor.runs_between_turns():
+            # The turn joins work the agent has started; nothing is sent to it.
+            messages = []
         # Stamp session_key on every message so the inner executor keys its client consistently,
         # matching the key used by enqueue_session_message (steering delivery depends on this).
         for message in messages:
@@ -900,6 +910,17 @@ class ExecutorAdapter(HarnessApp):
         Loops until cancelled by run_turn's finally. Best-effort — a failed or malformed
         injection logs and continues rather than raising.
         """
+        deliveries: set[asyncio.Task[None]] = set()
+        try:
+            await self._forward_injections(ctx, executor, deliveries)
+        finally:
+            for delivery in deliveries:
+                delivery.cancel()
+
+    async def _forward_injections(
+        self, ctx: TurnContext, executor: Executor, deliveries: set[asyncio.Task[None]]
+    ) -> None:
+        """Hand each injection to the executor, one at a time unless it takes several."""
         while True:
             try:
                 injection = await ctx.next_injection(timeout=None)
@@ -920,72 +941,87 @@ class ExecutorAdapter(HarnessApp):
                 continue
             if ctx.cancelled.is_set():
                 return
-            # Set when the harness may hold the message without confirming it.
-            unconfirmed = False
-            try:
-                with (
-                    input_delivery_scope(
-                        injection.model_dump(include=set(INPUT_FIELDS)),
-                        response_id=ctx.response_id,
-                    ),
-                    native_shell_authorization(injection.authorized_native_shell_command),
-                ):
-                    log_input_event(
-                        _logger, "native_input_steering_started", session_id=ctx.session_id
+            delivery = self._deliver_injection(ctx, executor, injection, content)
+            if not executor.runs_between_turns():
+                await delivery
+                continue
+            # The agent may hold this message while it takes, or drops, the next one.
+            task = asyncio.create_task(delivery)
+            deliveries.add(task)
+            task.add_done_callback(deliveries.discard)
+
+    async def _deliver_injection(
+        self,
+        ctx: TurnContext,
+        executor: Executor,
+        injection: CreateResponseRequest,
+        content: EnqueuedContent,
+    ) -> None:
+        """Send one injection, and report it consumed once the executor accepts it."""
+        # Set when the harness may hold the message without confirming it.
+        unconfirmed = False
+        try:
+            with (
+                input_delivery_scope(
+                    injection.model_dump(include=set(INPUT_FIELDS)),
+                    response_id=ctx.response_id,
+                ),
+                native_shell_authorization(injection.authorized_native_shell_command),
+            ):
+                log_input_event(
+                    _logger, "native_input_steering_started", session_id=ctx.session_id
+                )
+                try:
+                    accepted = await executor.enqueue_session_message(self._session_key, content)
+                    outcome = "executor_accepted" if accepted else "executor_refused"
+                except InjectionDeliveryAmbiguous as exc:
+                    # The harness may already hold the message; resending could duplicate it.
+                    # Its text can quote the harness's screen, so only its type is logged.
+                    _logger.warning(
+                        "Live message delivery is ambiguous (%s); not resending: %s",
+                        type(exc).__name__,
+                        "executor_ambiguous",
                     )
-                    try:
-                        accepted = await executor.enqueue_session_message(
-                            self._session_key, content
-                        )
-                        outcome = "executor_accepted" if accepted else "executor_refused"
-                    except InjectionDeliveryAmbiguous as exc:
-                        # The harness may already hold the message; resending could duplicate it.
-                        # Its text can quote the harness's screen, so only its type is logged.
-                        _logger.warning(
-                            "Live message delivery is ambiguous (%s); not resending: %s",
-                            type(exc).__name__,
-                            "executor_ambiguous",
-                        )
-                        accepted, outcome, unconfirmed = True, "executor_ambiguous", True
-                    except BaseException as exc:
-                        log_input_event(
-                            _logger,
-                            "native_input_steering_finished",
-                            session_id=ctx.session_id,
-                            outcome="cancelled"
-                            if isinstance(exc, asyncio.CancelledError)
-                            else "error",
-                            exception_type=type(exc).__name__,
-                        )
-                        raise
+                    accepted, outcome, unconfirmed = True, "executor_ambiguous", True
+                except BaseException as exc:
                     log_input_event(
                         _logger,
                         "native_input_steering_finished",
                         session_id=ctx.session_id,
-                        outcome=outcome,
+                        outcome="cancelled"
+                        if isinstance(exc, asyncio.CancelledError)
+                        else "error",
+                        exception_type=type(exc).__name__,
                     )
-            except Exception:
-                _logger.exception(
-                    "inner executor.enqueue_session_message failed; in-band injection lost"
+                    raise
+                log_input_event(
+                    _logger,
+                    "native_input_steering_finished",
+                    session_id=ctx.session_id,
+                    outcome=outcome,
                 )
-                continue
-            if not accepted:
-                _logger.warning(
-                    "inner executor refused in-band injection "
-                    "(supports_live_message_queue=False?); LLM will "
-                    "not see the steered message until the next turn"
+        except Exception:
+            _logger.exception(
+                "inner executor.enqueue_session_message failed; in-band injection lost"
+            )
+            return
+        if not accepted:
+            _logger.warning(
+                "inner executor refused in-band injection "
+                "(supports_live_message_queue=False?); LLM will "
+                "not see the steered message until the next turn"
+            )
+            return
+        # Echo injection_id so the runner drops the buffered copy and doesn't re-deliver it.
+        injection_id = getattr(injection, "injection_id", None)
+        if injection_id:
+            ctx.emit(
+                InjectionConsumedEvent(
+                    type="injection.consumed",
+                    injection_id=injection_id,
+                    delivery_unconfirmed=unconfirmed,
                 )
-                continue
-            # Echo injection_id so the runner drops the buffered copy and doesn't re-deliver it.
-            injection_id = getattr(injection, "injection_id", None)
-            if injection_id:
-                ctx.emit(
-                    InjectionConsumedEvent(
-                        type="injection.consumed",
-                        injection_id=injection_id,
-                        delivery_unconfirmed=unconfirmed,
-                    )
-                )
+            )
 
     async def _stable_tool_executor(
         self,
@@ -1494,6 +1530,50 @@ class ExecutorAdapter(HarnessApp):
             ctx.native_acceptance = event.native_acceptance
             ctx.framework_context_injected = event.framework_context_injected
             ctx.framework_context_ids = event.framework_context_ids
+        elif isinstance(event, TaskControls):
+            from omnigent.server.schemas import SessionTaskControlsEvent
+
+            ctx.emit(
+                SessionTaskControlsEvent(
+                    type="session.task_controls",
+                    conversation_id=ctx.session_id or self._session_key,
+                    tasks=event.tasks,
+                )
+            )
+        elif isinstance(event, AgentNotice):
+            from omnigent.server.schemas import SessionNoticeEvent
+
+            ctx.emit(
+                SessionNoticeEvent(
+                    type="session.notice",
+                    conversation_id=ctx.session_id or self._session_key,
+                    title=event.title,
+                    severity=event.severity,
+                    description=event.description,
+                )
+            )
+        elif isinstance(event, AgentPlan):
+            from omnigent.server.schemas import SessionTodosEvent
+
+            ctx.emit(
+                SessionTodosEvent(
+                    type="session.todos",
+                    conversation_id=ctx.session_id or self._session_key,
+                    todos=event.todos,
+                )
+            )
+        elif isinstance(event, CompactionEnded):
+            from omnigent.server.schemas import CompactionCompletedEvent, CompactionFailedEvent
+
+            if event.completed:
+                ctx.emit(
+                    CompactionCompletedEvent(
+                        type="response.compaction.completed",
+                        retained_summary=event.retained_summary or None,
+                    )
+                )
+            else:
+                ctx.emit(CompactionFailedEvent(type="response.compaction.failed"))
         elif isinstance(event, CompactionStarted):
             from omnigent.server.schemas import CompactionInProgressEvent
 
@@ -1512,6 +1592,21 @@ class ExecutorAdapter(HarnessApp):
                     summary=event.summary,
                     summary_model=event.model,
                     compacted_messages=event.compacted_messages,
+                )
+            )
+        elif isinstance(event, SessionActivity):
+            from omnigent.server.schemas import BackgroundTaskInfo, HarnessSessionActivityEvent
+
+            tasks = event.background_tasks
+            ctx.emit(
+                HarnessSessionActivityEvent(
+                    type="harness.session_activity",
+                    background_tasks=(
+                        None
+                        if tasks is None
+                        else [BackgroundTaskInfo.model_validate(row) for row in tasks]
+                    ),
+                    needs_turn=event.needs_turn,
                 )
             )
         elif isinstance(event, ModelOptionsReported):
@@ -1559,6 +1654,28 @@ class ExecutorAdapter(HarnessApp):
             )
         # ExecutorError handled by the caller (re-raises so the
         # scaffold can build a response.failed terminal event).
+
+    async def cancel_task(self, handle: str) -> bool:
+        return self._executor is not None and await self._executor.cancel_task(handle)
+
+    def session_activity(self, session_id: str) -> AsyncIterator[HarnessStreamEvent] | None:
+        executor = self._executor
+        if executor is None or not executor.runs_between_turns():
+            return None
+        return self._translated_activity(session_id)
+
+    async def _translated_activity(self, session_id: str) -> AsyncIterator[HarnessStreamEvent]:
+        events: asyncio.Queue[HarnessStreamEvent | None] = asyncio.Queue()
+        # Belongs to no response: a tool output is filed under its own call.
+        ctx = TurnContext("", events, asyncio.Event(), session_id=session_id)
+        followed: Executor | None = None
+        # A turn that did not stop cleanly is followed by a new executor.
+        while (executor := self._executor) is not None and executor is not followed:
+            followed = executor
+            async for event in executor.session_activity():
+                self._translate_event(event, ctx)
+                while (translated := events.get_nowait() if events.qsize() else None) is not None:
+                    yield translated
 
     def _build_error_detail(self, exception: BaseException) -> Any:
         """Map an exception to a semantic code the Omnigent retry allowlist recognizes.

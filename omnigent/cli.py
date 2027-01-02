@@ -9841,6 +9841,8 @@ def _materialize_harness_launcher_file(
             agent_dict["omnigent_mcp"] = acp_agent.omnigent_mcp
         if acp_agent.env_passthrough:
             agent_dict["env_passthrough"] = list(acp_agent.env_passthrough)
+        if acp_agent.protocol_version != 1:
+            agent_dict["protocol_version"] = acp_agent.protocol_version
         executor["acp_agent"] = agent_dict
 
     raw = {

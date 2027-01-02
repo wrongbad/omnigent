@@ -1691,6 +1691,7 @@ describe("session.background_tasks (FLAT envelope)", () => {
       conversation_id: "conv_abc",
       background_task_count: 1,
       background_tasks: [{ id: "proc_0", command: "npm run dev" }],
+      concurrent_prompts: true,
     });
     expect(events).toEqual([
       {
@@ -1698,6 +1699,7 @@ describe("session.background_tasks (FLAT envelope)", () => {
         conversationId: "conv_abc",
         backgroundTaskCount: 1,
         backgroundTasks: [{ id: "proc_0", command: "npm run dev" }],
+        concurrentPrompts: true,
       } satisfies SessionBackgroundTasksEvent,
     ]);
   });
@@ -1950,4 +1952,31 @@ describe("session.model_options (FLAT envelope)", () => {
     });
     expect(out).toEqual([]);
   });
+});
+
+it("keeps agent notices separate from turn errors", () => {
+  expect(
+    parse("session.notice", {
+      conversation_id: "conv_1",
+      severity: "error",
+      title: "Offline",
+      description: "Retry later",
+    }),
+  ).toEqual([
+    {
+      type: "session_notice",
+      conversationId: "conv_1",
+      severity: "error",
+      title: "Offline",
+      description: "Retry later",
+    },
+  ]);
+  expect(parse("session.notice", { conversation_id: "conv_1", severity: "info" })).toEqual([]);
+});
+
+it("accepts only live task controls with a handle", () => {
+  const job = { id: "job", kind: "tool_call", handle: "live", label: "Build" };
+  expect(
+    parse("session.task_controls", { conversation_id: "conv_1", tasks: [job, {}, null] }),
+  ).toEqual([{ type: "session_task_controls", conversationId: "conv_1", tasks: [job] }]);
 });

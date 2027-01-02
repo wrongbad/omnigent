@@ -293,6 +293,37 @@ class CompactionStarted(ExecutorEvent):
 
 
 @dataclass
+class TaskControls(ExecutorEvent):
+    """Live cancellation handles for individual tasks, including foreground tools."""
+
+    tasks: list[dict[str, str]]
+
+
+@dataclass
+class AgentNotice(ExecutorEvent):
+    """A live notification, separate from messages and turn failures."""
+
+    severity: str
+    title: str
+    description: str | None = None
+
+
+@dataclass
+class AgentPlan(ExecutorEvent):
+    """Current display tasks across all of the agent's plans."""
+
+    todos: list[dict[str, str]]
+
+
+@dataclass
+class CompactionEnded(ExecutorEvent):
+    """Display-only compaction. The agent owns its context and the transcript stays intact."""
+
+    completed: bool
+    retained_summary: str = ""
+
+
+@dataclass
 class CompactionComplete(ExecutorEvent):
     """The harness compacted its internal context.
 
@@ -324,6 +355,30 @@ class ModelOptionsReported(ExecutorEvent):
     """
 
     models: list[dict[str, object]]
+
+
+@dataclass
+class SessionActivity(ExecutorEvent):
+    """What an agent that :meth:`Executor.runs_between_turns` is doing beside its turns.
+
+    :param background_tasks: The work still running in the background, each row shaped
+        like ``BackgroundTaskInfo``; ``None`` when this event does not report it.
+    :param needs_turn: The agent has started work with no turn to carry it.
+    """
+
+    background_tasks: list[dict[str, str]] | None = None
+    needs_turn: bool = False
+
+
+BetweenTurnEvent = (
+    TaskControls
+    | SessionActivity
+    | ToolCallComplete
+    | AgentNotice
+    | AgentPlan
+    | CompactionStarted
+    | CompactionEnded
+)
 
 
 @dataclass
@@ -885,6 +940,24 @@ class Executor:
     def supports_live_message_queue(self) -> bool:
         """Whether ``enqueue_session_message()`` is expected to work during a running turn."""
         return False
+
+    def runs_between_turns(self) -> bool:
+        """Whether the agent takes messages at any time and can work with no turn open.
+
+        Its tool calls and background work can outlive a turn. Live messages are
+        passed on as they come, without waiting for the one before to be accepted.
+        """
+        return False
+
+    async def cancel_task(self, handle: str) -> bool:
+        """Request cancellation of a live task. Its final event determines the outcome."""
+        del handle
+        return False
+
+    async def session_activity(self) -> AsyncIterator[BetweenTurnEvent]:
+        """Yield what such an agent does while no turn is open, until the agent ends."""
+        return
+        yield  # Makes this an async generator.
 
     def supports_live_mcp_control(self) -> bool:
         """Whether ``live_mcp_statuses()`` and ``reconnect_live_mcp_server()`` are implemented."""

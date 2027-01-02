@@ -202,6 +202,8 @@ from omnigent.runner.resource_registry import (
     trim_terminal_output,
 )
 from omnigent.runner.resource_routes import register_resource_routes
+from omnigent.runner.session_activity import EVENT_TYPE as SESSION_ACTIVITY_EVENT_TYPE
+from omnigent.runner.session_activity import SessionActivityFollower
 from omnigent.runner.session_history import build_session_history, is_cancellation_marker
 from omnigent.runner.session_init_protocol import (
     RunnerSessionInitEnvelope,
@@ -2921,15 +2923,53 @@ def create_runner_app(
         lambda *args, **kwargs: server_client.post(*args, **kwargs)
     )
 
-    def _publish_session_background(session_id: str, running: bool) -> None:
+    def _publish_session_background(
+        session_id: str, running: bool, details: _JsonObject | None = None
+    ) -> None:
         if running:
             _sessions_with_background_shell.add(session_id)
         else:
             _sessions_with_background_shell.discard(session_id)
             _background_shell_pane_hold_since.pop(session_id, None)
-        background_reports.report(session_id, running)
+        background_reports.report(session_id, running, details)
 
     resource_registry.set_session_background_publisher(_publish_session_background)
+
+    def _report_session_activity(
+        session_id: str, tasks: list[_JsonObject], following: bool
+    ) -> None:
+        if process_manager is not None:
+            process_manager.set_background_work(session_id, bool(tasks))
+        _publish_session_background(
+            session_id,
+            bool(tasks),
+            {
+                "background_task_count": len(tasks),
+                "background_tasks": tasks,
+                "concurrent_prompts": following,
+            },
+        )
+
+    def _publish_between_turns(session_id: str, event: _JsonObject) -> None:
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("type") == "function_call_output":
+            _session_histories.setdefault(session_id, []).append(
+                {key: item[key] for key in ("type", "call_id", "output")}
+            )
+        _publish_event(session_id, event)
+
+    def _spawn_background(work: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.create_task(work)
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+
+    session_activity = SessionActivityFollower(
+        report_background=_report_session_activity,
+        publish=_publish_between_turns,
+        check_next_turn=lambda session_id: _spawn_background(
+            _check_and_start_next_turn(session_id)
+        ),
+    )
 
     def _format_terminal_command_for_failure(event: TerminalExitEvent) -> str:
         if event.command is None:
@@ -5366,6 +5406,7 @@ def create_runner_app(
         _session_sub_agent_resolved.pop(session_id, None)
         if _binding := _session_comment_relays.pop(session_id, None):
             _binding.relay.close()
+        session_activity.forget(session_id)
         _session_histories.pop(session_id, None)
         _last_server_item_id.pop(session_id, None)
         for pending in pending_elicitations.snapshot_for(session_id):
@@ -5801,6 +5842,7 @@ def create_runner_app(
         _session_histories=_session_histories,
         _session_spec_cache=_session_spec_cache,
         server_client=server_client,
+        _background_ids=session_activity.background_ids,
     )
     _append_cancellation_items = _session_history.append_cancellation_items
     _convert_raw_items_to_input = _session_history.convert_raw_items_to_input
@@ -6138,7 +6180,7 @@ def create_runner_app(
                 arm_subagent_child_start_timeout(
                     conv_id, acceptance=native_acceptance, request=acceptance_request
                 )
-        if inbox_recovery_checked:
+        if inbox_recovery_checked and not session_activity.wants_turn(conv_id):
             return
         try:
             loop = asyncio.get_running_loop()
@@ -6715,6 +6757,48 @@ def create_runner_app(
         )
         return False
 
+    async def _forward_injection(conversation_id: str, body: _JsonObject) -> None:
+        """Pass a buffered message on to the open turn; its copy stays until it is consumed."""
+        if process_manager is None:
+            return
+        try:
+            _hc = await process_manager.get_client(conversation_id, "any")
+            _injection_resp = await _hc.post(
+                f"/v1/sessions/{conversation_id}/events",
+                json=body,
+                timeout=5.0,
+            )
+            if _injection_resp.status_code >= 400:
+                _logger.warning(
+                    "post_session_events: mid-turn injection forward rejected "
+                    "conv=%s status=%s body=%s",
+                    conversation_id,
+                    _injection_resp.status_code,
+                    _response_body_preview(_injection_resp),
+                    extra={"session_id": conversation_id},
+                )
+            else:
+                _logger.debug(
+                    "post_session_events: mid-turn injection forward accepted conv=%s status=%s",
+                    conversation_id,
+                    _injection_resp.status_code,
+                    extra={"session_id": conversation_id},
+                )
+        except (TimeoutError, httpx.HTTPError, RuntimeError):
+            _logger.debug(
+                "mid-turn injection forward failed for %s; LLM will see message on next turn",
+                conversation_id,
+                exc_info=True,
+                extra={"session_id": conversation_id},
+            )
+
+    def _forward_held_messages(conversation_id: str) -> None:
+        """Pass on messages that came before the turn was ready to take them."""
+        for body in _session_message_buffers.get(conversation_id, []):
+            if "injection_id" not in body:
+                body["injection_id"] = f"inj_{uuid.uuid4().hex[:16]}"
+                _spawn_background(_forward_injection(conversation_id, body))
+
     async def _check_and_start_next_turn(session_id: str) -> None:
         with scheduled_run_scope(None, session_id=session_id):
             await _drain_next_turn(session_id)
@@ -6734,6 +6818,16 @@ def create_runner_app(
                 return
 
             buf = _session_message_buffers.get(session_id)
+            if not buf and (agent_turn := session_activity.take_turn(session_id)) is not None:
+                _begin_turn_slot(session_id)
+                _publish_turn_status(session_id, "running")
+                _turn_task = asyncio.create_task(
+                    _run_turn_bg(agent_turn, session_id), name=f"turn-agent-{session_id}"
+                )
+                _active_turns[session_id] = _turn_task
+                _turn_task.add_done_callback(_background_tasks.discard)
+                _background_tasks.add(_turn_task)
+                return
             if not buf:
                 _rewake_parent_if_inbox_stranded(session_id)
                 return
@@ -6770,7 +6864,12 @@ def create_runner_app(
             # message and silently no-opping it (the runner already returned 200,
             # so the server won't fall back). Drain one at a time (like native)
             # whenever a /compact is buffered, so each lands as its own turn.
-            if _is_native_harness(session_id) or any(_is_sdk_compact_body(b) for b in buf):
+            # An agent that takes messages at any time gets each one as its own prompt.
+            if (
+                _is_native_harness(session_id)
+                or session_activity.follows(session_id)
+                or any(_is_sdk_compact_body(b) for b in buf)
+            ):
                 next_body = buf.pop(0)
                 all_bodies = [next_body]
                 if not buf:
@@ -8129,7 +8228,10 @@ def create_runner_app(
                     harness_name,
                     format_supported(_supported) if _supported else "no effort override",
                 )
-        if _session_histories[conv]:
+        if msg_body.get("content") == [] and session_activity.follows(conv):
+            # The agent is already at work; the turn joins it without a prompt.
+            harness_body["content"] = []
+        elif _session_histories[conv]:
             harness_body["content"] = _session_histories[conv]
         else:
             harness_body["content"] = msg_body.get(
@@ -9568,6 +9670,17 @@ def create_runner_app(
                                     )
                                     continue
 
+                                if _evt_type == SESSION_ACTIVITY_EVENT_TYPE:
+                                    # Never relayed; the server gets a background report.
+                                    session_activity.observe_turn(
+                                        conv_id,
+                                        event,
+                                        client=client,
+                                        turn=_turn_message_bodies.get(conv_id) or body,
+                                    )
+                                    _forward_held_messages(conv_id)
+                                    continue
+
                                 if _evt_type == "harness.model_options":
                                     # An ACP agent's own model list, kept by the
                                     # server for the session's picker. Never relayed.
@@ -10272,7 +10385,7 @@ def create_runner_app(
                     _awaiting_approval = pending_approvals.has_pending(conversation_id)
                     _can_forward = (
                         not _native
-                        and not _awaiting_approval
+                        and (not _awaiting_approval or session_activity.follows(conversation_id))
                         and conversation_id in _live_response_id
                     )
                     if _can_forward:
@@ -10290,39 +10403,8 @@ def create_runner_app(
                         [],
                     ).append(message_body)
                     _remember_taken_input(conversation_id, message_body)
-                    if _can_forward and process_manager is not None:
-                        try:
-                            _hc = await process_manager.get_client(conversation_id, "any")
-                            _injection_resp = await _hc.post(
-                                f"/v1/sessions/{conversation_id}/events",
-                                json=message_body,
-                                timeout=5.0,
-                            )
-                            if _injection_resp.status_code >= 400:
-                                _logger.warning(
-                                    "post_session_events: mid-turn injection forward rejected "
-                                    "conv=%s status=%s body=%s",
-                                    conversation_id,
-                                    _injection_resp.status_code,
-                                    _response_body_preview(_injection_resp),
-                                    extra={"session_id": conversation_id},
-                                )
-                            else:
-                                _logger.debug(
-                                    "post_session_events: mid-turn injection forward accepted "
-                                    "conv=%s status=%s",
-                                    conversation_id,
-                                    _injection_resp.status_code,
-                                    extra={"session_id": conversation_id},
-                                )
-                        except (TimeoutError, httpx.HTTPError, RuntimeError):
-                            _logger.debug(
-                                "mid-turn injection forward failed for %s; "
-                                "LLM will see message on next turn",
-                                conversation_id,
-                                exc_info=True,
-                                extra={"session_id": conversation_id},
-                            )
+                    if _can_forward:
+                        await _forward_injection(conversation_id, message_body)
                     return JSONResponse(
                         status_code=202,
                         content={
@@ -12078,6 +12160,7 @@ def create_runner_app(
         # below (which skips native harnesses entirely).
         # A server that rejected the background flag may have been upgraded.
         background_reports.resume()
+        session_activity.resync()
         # A restarted server lost the ACP model lists it was sent.
         forget_acp_model_options()
         if resource_registry is not None:

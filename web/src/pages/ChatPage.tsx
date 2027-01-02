@@ -1124,7 +1124,7 @@ export function ChatPage() {
           chat.status,
           chat.sessionStatus,
           chat.queuedMessages,
-          (isMainSession || readAlwaysSteer()) && options?.queue !== true,
+          (isMainSession || chat.concurrentPrompts || readAlwaysSteer()) && options?.queue !== true,
           opensSideChat,
           holdsInitialDraft(chat),
         )
@@ -2916,7 +2916,9 @@ function ComposerImpl(
   // No server session behind a temp id — gate goal/workspace fetches on it so
   // the create window issues no `/v1/sessions/temp:*` requests.
   const composerSessionId = isTempConvId(conversationId) ? null : conversationId;
-  const steersMidTurn = useIsMainSession(composerSessionId);
+  const isMainComposer = useIsMainSession(composerSessionId);
+  const agentTakesMessagesMidTurn = useChatStore((s) => s.concurrentPrompts);
+  const steersMidTurn = isMainComposer || agentTakesMessagesMidTurn;
   // Over a full screen space the pickers show only in its Open session menu: a shortcut or
   // command opens that menu first, then the picker once the menu offers its slot.
   const [pendingPicker, setPendingPicker] = useState<"harness" | "permission" | null>(null);

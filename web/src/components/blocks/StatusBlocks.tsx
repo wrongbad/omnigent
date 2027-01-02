@@ -1027,7 +1027,14 @@ export function RetryIndicator({
  * rendered as a `Shimmer` in `ChatPage` to match the "Working…"
  * indicator.
  */
-export function CompactionMarker() {
+export function CompactionMarker({ retainedSummary }: { retainedSummary?: string } = {}) {
+  if (retainedSummary)
+    return (
+      <details className="text-sm text-muted-foreground">
+        <summary className="cursor-pointer">Conversation compacted</summary>
+        <div className="mt-2 whitespace-pre-wrap [overflow-wrap:anywhere]">{retainedSummary}</div>
+      </details>
+    );
   return (
     <div className="flex items-center gap-2 text-muted-foreground text-sm italic">
       <ShrinkIcon className="size-3" />

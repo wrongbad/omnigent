@@ -2714,6 +2714,7 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         conversationId: "conv_abc",
         backgroundTaskCount: 1,
         backgroundTasks: tasks,
+        concurrentPrompts: false,
       });
       expect(useChatStore.getState().backgroundTaskCount).toBe(1);
       expect(useChatStore.getState().backgroundTasks).toEqual(tasks);
@@ -2723,6 +2724,7 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         conversationId: "conv_abc",
         backgroundTaskCount: 0,
         backgroundTasks: [],
+        concurrentPrompts: false,
       });
       expect(useChatStore.getState().backgroundTaskCount).toBe(0);
       expect(useChatStore.getState().backgroundTasks).toEqual([]);
@@ -2735,8 +2737,33 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         conversationId: "conv_other",
         backgroundTaskCount: 2,
         backgroundTasks: [],
+        concurrentPrompts: true,
       });
       expect(useChatStore.getState().backgroundTaskCount).toBe(0);
+      expect(useChatStore.getState().concurrentPrompts).toBe(false);
+    });
+
+    it("sends what was queued once the agent shows it takes messages mid-turn", () => {
+      const steerAllQueuedMessages = vi.fn();
+      const original = useChatStore.getState().steerAllQueuedMessages;
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        concurrentPrompts: false,
+        steerAllQueuedMessages,
+      });
+      const report: Parameters<typeof handleSessionEvent>[0] = {
+        type: "session_background_tasks",
+        conversationId: "conv_abc",
+        backgroundTaskCount: 0,
+        backgroundTasks: [],
+        concurrentPrompts: true,
+      };
+      handleSessionEvent(report);
+      handleSessionEvent(report);
+      expect(useChatStore.getState().concurrentPrompts).toBe(true);
+      // A later report leaves alone what the user has queued on purpose since.
+      expect(steerAllQueuedMessages).toHaveBeenCalledExactlyOnceWith("conv_abc");
+      useChatStore.setState({ concurrentPrompts: false, steerAllQueuedMessages: original });
     });
   });
 

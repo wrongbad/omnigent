@@ -780,6 +780,10 @@ _session_background_tasks_cache: WorkspaceScopedCache[str, list[BackgroundTaskIn
 )
 
 
+# Sessions whose runner reported an agent that takes messages at any time.
+_session_concurrent_prompts_cache: WorkspaceScopedCache[str, bool] = WorkspaceScopedCache()
+
+
 # Background agents a finished claude-native turn left running, as of this
 # replica's last ``waiting`` edge. Any other status edge drops the entry.
 _session_background_agents_cache: WorkspaceScopedCache[str, list[BackgroundTaskInfo]] = (
@@ -1487,6 +1491,7 @@ __all__ = [
     "_session_background_task_count_cache",
     "_session_background_tasks_cache",
     "_session_blocked_on_cache",
+    "_session_concurrent_prompts_cache",
     "_session_error_label_intake",
     "_session_error_label_locks",
     "_session_forwarded_input_ids",

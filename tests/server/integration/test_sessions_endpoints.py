@@ -1783,6 +1783,7 @@ async def test_external_background_work_lists_tasks_for_the_composer(
     A runner's task list publishes ``session.background_tasks`` and reaches the snapshot.
 
     It publishes no status edge and leaves the sidebar flag alone; ``0`` clears it.
+    The same report says whether the agent takes messages while it works.
     """
     from omnigent.server.routes import sessions as sessions_module
 
@@ -1791,7 +1792,7 @@ async def test_external_background_work_lists_tasks_for_the_composer(
     agent = await create_test_agent(client)
     session = await _create_session(client, agent["id"])
 
-    async def report(count: int, commands: list[str]) -> dict[str, Any]:
+    async def report(count: int, commands: list[str], **extra: object) -> dict[str, Any]:
         """Post one task list and return the session snapshot after it."""
         resp = await client.post(
             f"/v1/sessions/{session['id']}/events",
@@ -1800,6 +1801,7 @@ async def test_external_background_work_lists_tasks_for_the_composer(
                 "data": {
                     "background_task_count": count,
                     "background_tasks": [{"command": command} for command in commands],
+                    **extra,
                 },
             },
         )
@@ -1814,21 +1816,29 @@ async def test_external_background_work_lists_tasks_for_the_composer(
         assert flagged.status_code == 202, flagged.text
         published.clear()
         listed = await report(1, ["npm run dev"])
+        concurrent = await report(0, [], concurrent_prompts=True)
         cleared = await report(0, [])
 
         assert listed["background_task_count"] == 1
         assert [task["command"] for task in listed["background_tasks"]] == ["npm run dev"]
         assert cleared.get("background_task_count") is None
+        assert [snapshot["concurrent_prompts"] for snapshot in (listed, concurrent, cleared)] == [
+            False,
+            True,
+            False,
+        ]
         assert [
             (
                 event["type"],
                 event["background_task_count"],
                 [task["command"] for task in event["background_tasks"]],
+                event["concurrent_prompts"],
             )
             for _, event in published
         ] == [
-            ("session.background_tasks", 1, ["npm run dev"]),
-            ("session.background_tasks", 0, []),
+            ("session.background_tasks", 1, ["npm run dev"], False),
+            ("session.background_tasks", 0, [], True),
+            ("session.background_tasks", 0, [], False),
         ]
         list_resp = await client.get("/v1/sessions")
         row = next(s for s in list_resp.json()["data"] if s["id"] == session["id"])
@@ -15992,3 +16002,20 @@ async def test_skill_command_forwards_a_genie_session_mode_from_its_launch_args(
 
     assert forwarded, "the skill command reached no runner"
     assert forwarded[-1]["genie_permission_mode"] == "ask-for-approval"
+
+
+async def test_cancel_task_routes_only_to_existing_runner(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    runner = AsyncMock()
+    runner.post.return_value = httpx.Response(204)
+    resolve = AsyncMock(return_value=runner)
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", resolve)
+    path = f"/v1/sessions/{session['id']}/tasks/cancel"
+    assert (await client.post(path, json={"handle": "job"})).status_code == 204
+    assert resolve.await_args.kwargs["for_control"]
+    assert runner.post.await_args.kwargs["json"] == {"type": "cancel_task", "handle": "job"}
+    runner.post.return_value = httpx.Response(409)
+    assert (await client.post(path, json={"handle": "stale"})).status_code == 409

@@ -321,6 +321,13 @@ class MessageEvent(BaseModel):
         return CreateResponseRequest(**payload)
 
 
+class CancelTaskEvent(BaseModel):
+    """Target one advertised task without interrupting the turn."""
+
+    type: Literal["cancel_task"]
+    handle: str = Field(min_length=1, max_length=128)
+
+
 class InterruptEvent(BaseModel):
     """
     Downward ``interrupt`` event — cancel the in-flight turn.
@@ -439,7 +446,12 @@ class PolicyVerdictEvent(BaseModel):
 # unknown values raise 422 (fail-loud per
 # ``designs/DESIGN_PRINCIPLES.md``).
 InboundEventRequest = Annotated[
-    MessageEvent | InterruptEvent | ToolResultEvent | ApprovalEvent | PolicyVerdictEvent,
+    MessageEvent
+    | CancelTaskEvent
+    | InterruptEvent
+    | ToolResultEvent
+    | ApprovalEvent
+    | PolicyVerdictEvent,
     Field(discriminator="type"),
 ]
 
@@ -1240,6 +1252,12 @@ class HarnessApp:
             response_model=None,
         )
         router.add_api_route(
+            "/sessions/{conversation_id}/activity",
+            self._get_session_activity,
+            methods=["GET"],
+            response_model=None,
+        )
+        router.add_api_route(
             "/sessions/{conversation_id}/mcp-status",
             self._get_live_mcp_status,
             methods=["GET"],
@@ -1252,6 +1270,30 @@ class HarnessApp:
             response_model=None,
         )
         return router
+
+    async def cancel_task(self, handle: str) -> bool:
+        """Request a single task cancellation on an already-running harness."""
+        return False
+
+    def session_activity(self, session_id: str) -> AsyncIterator[HarnessStreamEvent] | None:
+        """Stream what the agent does with no turn open, or ``None`` if it does nothing then."""
+        return None
+
+    async def _get_session_activity(self, conversation_id: str, request: Request) -> Response:
+        """Handle ``GET /v1/sessions/{conversation_id}/activity`` as an SSE stream."""
+        denied = self._check_auth(request)
+        if denied is not None:
+            return denied
+        self._check_conversation_id(request, conversation_id)
+        activity = self.session_activity(conversation_id)
+        if activity is None:
+            return Response(status_code=status.HTTP_404_NOT_FOUND)
+
+        async def frames() -> AsyncIterator[bytes]:
+            async for event in activity:
+                yield _format_sse_event(event)
+
+        return StreamingResponse(frames(), media_type="text/event-stream")
 
     def _live_mcp_request_error(self, request: Request, conversation_id: str) -> Response | None:
         """Authorize a live-MCP request; refuse one this harness cannot answer."""
@@ -1424,6 +1466,9 @@ class HarnessApp:
                     request.headers.get(FACTORY_ROLE_AUTOMATION_HEADER) == "true"
                 ),
             )
+        if isinstance(body, CancelTaskEvent):
+            accepted = await self.cancel_task(body.handle)
+            return Response(status_code=204 if accepted else 409)
         if isinstance(body, InterruptEvent):
             return await self._handle_interrupt_event()
         if isinstance(body, ToolResultEvent):

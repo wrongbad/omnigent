@@ -164,6 +164,8 @@ interface SessionResponseWire {
    * it. Absent when none are tracked.
    */
   background_tasks?: BackgroundTaskInfo[] | null;
+  /** Whether the agent takes messages while it works. Absent on an older server. */
+  concurrent_prompts?: boolean;
   /**
    * Background agents a finished claude-native turn left running, while the
    * session waits on them. `status` still reads ``"running"`` then, for older
@@ -405,6 +407,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     status: snapshotStatus(wire),
     backgroundTaskCount: wire.background_task_count ?? undefined,
     backgroundTasks: parseBackgroundTasks(wire.background_tasks),
+    concurrentPrompts: wire.concurrent_prompts,
     backgroundAgents: parseBackgroundTasks(wire.background_agents),
     createdAt: wire.created_at,
     updatedAt: wire.updated_at ?? null,
@@ -2440,4 +2443,18 @@ export async function approve(
   return postEventResponseFromWire(
     await readJsonOrThrow<{ queued: boolean; item_id?: string; already_answered?: boolean }>(res),
   );
+}
+
+/** Request cancellation. Only the agent can report when the task actually stops. */
+export async function cancelSessionTask(sessionId: string, handle: string): Promise<void> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/tasks/cancel`,
+    {
+      method: "POST",
+      retryRateLimited: true,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ handle }),
+    },
+  );
+  if (!res.ok) throw await apiErrorFromResponse(res);
 }

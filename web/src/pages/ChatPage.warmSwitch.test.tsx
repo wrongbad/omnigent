@@ -1382,7 +1382,7 @@ describe("ChatPage warm switch", () => {
     expect(getSessionDraft("conv_b")?.text).toBe("beta draft");
   });
 
-  it("sends to the Main session mid-turn with Always steer off, and queues for another", async () => {
+  it("sends mid-turn to the Main session or an agent that takes it, and queues for another", async () => {
     resetStreamSlotManager();
     vi.spyOn(alwaysSteer, "readAlwaysSteer").mockReturnValue(false);
     const send = vi.fn().mockResolvedValue(undefined);
@@ -1422,6 +1422,14 @@ describe("ChatPage warm switch", () => {
     expect(enqueue).toHaveBeenCalledOnce();
     expect(enqueue.mock.lastCall?.[3]).toBe("conv_b");
     expect(send).toHaveBeenCalledOnce();
+
+    // Its agent takes messages while it works: the next one goes in now.
+    act(() => useChatStore.setState({ concurrentPrompts: true }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "also beta" } });
+    await act(async () => fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" }));
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.lastCall?.[0]).toBe("also beta");
+    expect(enqueue).toHaveBeenCalledOnce();
   });
 
   it("clears command and attachment errors without remounting the transcript", async () => {

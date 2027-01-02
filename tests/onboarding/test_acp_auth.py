@@ -129,6 +129,22 @@ def test_env_passthrough_rejects_non_names(value: object) -> None:
         acp_agents({"acp": {"agents": [{"name": "A", "command": "a", "env_passthrough": value}]}})
 
 
+def test_protocol_version_defaults_to_v1_and_round_trips() -> None:
+    agents = [
+        {"name": "A", "command": "a", "protocol_version": 2},
+        {"name": "B", "command": "b"},
+    ]
+    entries = acp_agents({"acp": {"agents": agents}})
+    assert [entry.protocol_version for entry in entries] == [2, 1]
+    assert acp_agents_settings(entries) == {"acp": {"agents": agents}}
+
+
+@pytest.mark.parametrize("value", [3, "2", True])
+def test_protocol_version_rejects_other_values(value: object) -> None:
+    with pytest.raises(ValueError, match="protocol_version must be 1 or 2"):
+        acp_agents({"acp": {"agents": [{"name": "A", "command": "a", "protocol_version": value}]}})
+
+
 def test_shadowed_builtin_acp_rows_matches_row_ids_only() -> None:
     """Only a slug equal to a row id shadows it — an alias-shaped name does not.
 

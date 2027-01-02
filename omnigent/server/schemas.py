@@ -2527,6 +2527,8 @@ class SessionResponse(BaseModel):
     :param background_tasks: Per-shell detail for the running tally above,
         so a reload can restore each shell's description/command. ``None`` when
         none are tracked (or when an older runner reported only the count).
+    :param concurrent_prompts: Whether the agent takes messages while it works, so
+        a client sends each one at once instead of holding it until the turn ends.
     :param created_at: Unix epoch seconds of creation.
     :param title: Optional human-readable title, e.g.
         ``"debugging auth flow"``. ``None`` when unset.
@@ -2792,6 +2794,7 @@ class SessionResponse(BaseModel):
     waiting: bool = False
     background_task_count: int | None = None
     background_tasks: list[BackgroundTaskInfo] | None = None
+    concurrent_prompts: bool = False
     created_at: int
     updated_at: int | None = None
     title: str | None = None
@@ -5061,23 +5064,26 @@ class SessionBackgroundTasksEvent(_SSEEventBase):
     Background tasks of a session changed between its turns.
 
     Emitted when a codex-native forwarder's listing of its thread's background
-    terminals changes. Claude's shells ride on its turn's ``session.status``
-    edge instead, because Claude reports them only when a turn ends.
+    terminals changes, or when an ACP v2 agent's background work does. Claude's
+    shells ride on its turn's ``session.status`` edge instead, because Claude
+    reports them only when a turn ends.
 
     :param type: Always ``"session.background_tasks"``.
     :param conversation_id: Session identifier, e.g. ``"conv_abc123"``.
     :param background_task_count: Background tasks still running, e.g. ``1``.
         ``0`` clears the composer's indicator.
     :param background_tasks: Detail for each counted task, e.g. its command.
+    :param concurrent_prompts: Whether the agent takes messages while it works.
 
     Category: **transient** (SSE-only). The session snapshot carries the same
-    tally, so reconnecting clients restore it.
+    values, so reconnecting clients restore it.
     """
 
     type: Literal["session.background_tasks"]
     conversation_id: str
     background_task_count: int
     background_tasks: list[BackgroundTaskInfo] = Field(default_factory=list)
+    concurrent_prompts: bool = False
 
 
 class SessionAgentChangedEvent(_SSEEventBase):
@@ -5101,6 +5107,24 @@ class SessionAgentChangedEvent(_SSEEventBase):
     conversation_id: str
     agent_id: str
     agent_name: str
+
+
+class SessionTaskControlsEvent(_SSEEventBase):
+    """Ephemeral handles, replaced whenever a task gains or loses cancellation support."""
+
+    type: Literal["session.task_controls"]
+    conversation_id: str
+    tasks: list[dict[str, str]]
+
+
+class SessionNoticeEvent(_SSEEventBase):
+    """Transient agent notice. Severity never changes the turn outcome."""
+
+    type: Literal["session.notice"]
+    conversation_id: str
+    title: str
+    severity: str
+    description: str | None = None
 
 
 class SessionTodosEvent(_SSEEventBase):
@@ -6296,6 +6320,8 @@ class CompactionCompletedEvent(_SSEEventBase):
         if truncation-based or server-side.
     """
 
+    # Display only. Unlike summary, this never replaces conversation history.
+    retained_summary: str | None = None
     type: Literal["response.compaction.completed"]
     total_tokens: int | None = None
     summary: str | None = None
@@ -6552,6 +6578,8 @@ ServerStreamEvent = Annotated[
     | SessionCodexApprovalModeEvent
     | SessionBackgroundTasksEvent
     | SessionAgentChangedEvent
+    | SessionTaskControlsEvent
+    | SessionNoticeEvent
     | SessionTodosEvent
     | SessionTerminalPendingEvent
     | SessionSandboxStatusEvent
@@ -6778,11 +6806,31 @@ class HarnessModelOptionsEvent(_SSEEventBase):
     models: list[NativeModelOption]
 
 
+class HarnessSessionActivityEvent(_SSEEventBase):
+    """
+    Runner-internal marker: what an agent that works between turns is doing.
+
+    Emitted by the adapter from a :class:`~omnigent.inner.executor.SessionActivity`,
+    in a turn's stream and in the harness's between-turn activity stream. **Never**
+    relayed to external clients.
+
+    :param type: Always ``"harness.session_activity"``.
+    :param background_tasks: The work still running in the background, or ``None``
+        when this event does not report it.
+    :param needs_turn: The agent has started work that needs a turn to carry it.
+    """
+
+    type: Literal["harness.session_activity"]
+    background_tasks: list[BackgroundTaskInfo] | None = None
+    needs_turn: bool = False
+
+
 HarnessStreamEvent = (
     ServerStreamEvent
     | InjectionConsumedEvent
     | PolicyEvaluationRequestEvent
     | HarnessModelOptionsEvent
+    | HarnessSessionActivityEvent
     | SubagentStartedEvent
     | SubagentCompletedEvent
     | SubagentToolCallEvent

@@ -53,7 +53,8 @@ export function useShortcutPageContext(): ShortcutPageContext {
   const conversationId = useChatStore((state) => state.conversationId);
   // The Main session sends a mid-turn message at once whatever the preference, as its composer does.
   const steersInMain = useIsMainSession(conversationId);
-  const alwaysSteer = useAlwaysSteer() || steersInMain;
+  const agentTakesMessagesMidTurn = useChatStore((state) => state.concurrentPrompts);
+  const alwaysSteer = useAlwaysSteer() || steersInMain || agentTakesMessagesMidTurn;
   // The open session's main area, which may show the classic Terminal view in the panes view's place.
   const panesView = usePanesViewShown(conversationId);
   return {

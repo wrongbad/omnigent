@@ -495,6 +495,7 @@ export interface CompactionInProgress {
 /** `response.compaction.completed` — compaction finished successfully. */
 export interface CompactionCompleted {
   type: "compaction_completed";
+  retainedSummary?: string;
   /**
    * Tiktoken estimate of the post-compaction context size in tokens.
    * `null` when unavailable. Use to update the context-ring without
@@ -701,6 +702,8 @@ export interface SessionBackgroundTasksEvent {
   conversationId: string;
   backgroundTaskCount: number;
   backgroundTasks: BackgroundTaskInfo[];
+  /** Whether the agent takes messages while it works. */
+  concurrentPrompts: boolean;
 }
 
 /**
@@ -718,6 +721,27 @@ export interface SessionAgentChangedEvent {
   conversationId: string;
   agentId: string;
   agentName: string;
+}
+
+export interface TaskControl {
+  id: string;
+  kind: string;
+  label: string;
+  handle: string;
+}
+
+export interface SessionTaskControlsEvent {
+  type: "session_task_controls";
+  conversationId: string;
+  tasks: TaskControl[];
+}
+
+export interface SessionNoticeEvent {
+  type: "session_notice";
+  conversationId: string;
+  title: string;
+  severity: string;
+  description?: string;
 }
 
 /**
@@ -1100,6 +1124,8 @@ export type StreamEvent =
   | SessionCodexApprovalModeEvent
   | SessionBackgroundTasksEvent
   | SessionAgentChangedEvent
+  | SessionTaskControlsEvent
+  | SessionNoticeEvent
   | SessionTodosEvent
   | SessionTerminalPendingEvent
   | SessionSandboxStatusEvent

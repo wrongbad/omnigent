@@ -2304,6 +2304,7 @@ def _build_acp_spawn_env(
         AcpAgentEntry,
         acp_agents,
         parse_env_passthrough,
+        parse_protocol_version,
         resolve_acp_agent,
     )
 
@@ -2347,6 +2348,7 @@ def _build_acp_spawn_env(
             omnigent_mcp=omnigent_mcp,
             inject_system_prompt=inject_system_prompt,
             env_passthrough=parse_env_passthrough(embedded.get("env_passthrough")),
+            protocol_version=parse_protocol_version(embedded.get("protocol_version")),
         )
     else:
         agent = resolve_acp_agent(slug) if slug else None
@@ -2372,6 +2374,8 @@ def _build_acp_spawn_env(
         env["HARNESS_ACP_OMNIGENT_MCP"] = "1" if agent.omnigent_mcp else "0"
         if not agent.inject_system_prompt:
             env["HARNESS_ACP_INJECT_SYSTEM_PROMPT"] = "0"
+        if agent.protocol_version != 1:
+            env["HARNESS_ACP_PROTOCOL_VERSION"] = str(agent.protocol_version)
         if agent.env_passthrough:
             # Names only; the harness reads each value from its own environment.
             env["HARNESS_ACP_ENV_PASSTHROUGH"] = ",".join(agent.env_passthrough)

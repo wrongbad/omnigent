@@ -290,7 +290,7 @@ export type Bubble =
       createdAtS?: number;
     }
   | { kind: "compaction_loading"; itemId: string; createdAtS?: number }
-  | { kind: "compaction"; itemId: string }
+  | { kind: "compaction"; itemId: string; retainedSummary?: string }
   | { kind: "subagent_activity"; itemId: string; data: Record<string, unknown> }
   | {
       kind: "routing_decision";
@@ -1023,6 +1023,7 @@ function walkBubbles(
       lastBubbleStart = i;
       lastBubbleCount = 1;
       bubbles.push({
+        ...(b.retainedSummary ? { retainedSummary: b.retainedSummary } : {}),
         kind: "compaction",
         itemId: b.ctx.itemId ?? `compaction_${i}`,
       });

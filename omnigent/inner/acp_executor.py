@@ -54,6 +54,7 @@ import os
 import re
 import secrets
 import shlex
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -669,6 +670,8 @@ if not math.isfinite(_PROMPT_TIMEOUT_SECONDS) or _PROMPT_TIMEOUT_SECONDS <= 0:
 
 # Idle timeout for the initial ACP handshake (initialize / session setup).
 _INIT_TIMEOUT_SECONDS = 30.0
+# How long an agent that first names only its current model may take to list the rest.
+_LATE_MODELS_SECONDS = 5.0
 
 # Agent stderr kept for diagnostics: how many trailing lines to retain, how many
 # to quote in a turn error, and the per-line cap (a chatty CLI can emit one
@@ -2679,6 +2682,11 @@ class AcpExecutor(Executor):
         await self._ensure_initialized()
         await self._ensure_session()
         await self._drain_stale_queue()
+        # An agent still looking its models up names only the current one at first.
+        deadline = time.monotonic() + _LATE_MODELS_SECONDS
+        while len(self._advertised_models or []) == 1 and time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+            await self._drain_stale_queue()
         self._initial_model = self._active_model
         return self._model_options()
 

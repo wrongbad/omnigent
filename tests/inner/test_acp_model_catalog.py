@@ -21,6 +21,7 @@ option = {
     "name": "Model", "category": "model", "type": "select", "currentValue": "small",
     "options": [{"value": "big", "name": "Big"}, {"value": "small", "name": "Small"}],
 }
+late = len(sys.argv) > 3
 for line in sys.stdin:
     request = json.loads(line)
     print(request["method"], file=log, flush=True)
@@ -29,10 +30,17 @@ for line in sys.stdin:
         result = {"protocolVersion": version, "capabilities": {"session": {}}}
     elif request["method"] == "session/new":
         result = {"sessionId": "s1", "configOptions": [option]}
+        if late:
+            result["configOptions"] = [{**option, "options": option["options"][1:]}]
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+    if late and request["method"] == "session/new":
+        update = {"sessionUpdate": "config_option_update", "configOptions": [option]}
+        params = {"sessionId": "s1", "update": update}
+        print(json.dumps({"method": "session/update", "params": params}), flush=True)
 """
 
 
+@pytest.mark.parametrize("late", [False, True], ids=["at once", "late"])
 @pytest.mark.parametrize(
     ("version", "requests"),
     [
@@ -41,12 +49,12 @@ for line in sys.stdin:
     ],
 )
 async def test_agent_lists_its_models_without_being_prompted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: int, requests: list[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: int, requests: list[str], late: bool
 ) -> None:
     isolate_provider_resolution(monkeypatch, tmp_path)
     script, log = tmp_path / "agent.py", tmp_path / "requests.log"
     script.write_text(_AGENT)
-    command = shlex.join([sys.executable, str(script), str(version), str(log)])
+    command = shlex.join([sys.executable, str(script), str(version), str(log), *["late"] * late])
     agent = {"name": "Synthetic", "command": command, "protocol_version": version}
     (tmp_path / "config.yaml").write_text(yaml.safe_dump({"acp": {"agents": [agent]}}))
 

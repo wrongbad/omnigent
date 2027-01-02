@@ -4236,13 +4236,17 @@ function NewChatLandingContent({
   } = useHostModelOptions(selectedHostId, "devin-native", canLoadHostModels("devin-native"), {
     poll: selectedNativeHarness === "devin-native",
   });
-  // Each lookup starts the agent, so this one doesn't poll.
-  const { data: hostAcpModelOptions, isLoading: hostAcpModelsLoading } = useHostModelOptions(
-    selectedHostId,
-    acpHarness ?? "acp",
-    acpHarness !== null && canLoadHostModels(acpHarness),
-    { poll: false },
-  );
+  // Each lookup starts the agent, so this one asks again when the picker opens, not on a timer.
+  const acpModelsEnabled = acpHarness !== null && canLoadHostModels(acpHarness);
+  const {
+    data: hostAcpModelOptions,
+    isLoading: hostAcpModelsLoading,
+    isStale: hostAcpModelsStale,
+    refetch: refetchAcpModels,
+  } = useHostModelOptions(selectedHostId, acpHarness ?? "acp", acpModelsEnabled, {
+    poll: false,
+    retry: true,
+  });
   const acpModelOptions = useMemo(
     () => (acpHarness !== null ? (hostAcpModelOptions ?? []) : []),
     [acpHarness, hostAcpModelOptions],
@@ -9376,7 +9380,10 @@ function NewChatLandingContent({
                           agentEntries={agentEntries}
                           harnessEntries={harnessEntries}
                           blockedReasons={sandboxSelected ? sandboxBlockedReasons : undefined}
-                          onPrefetchEntries={prefetchSandboxPreviews}
+                          onPrefetchEntries={(agentIds) => {
+                            prefetchSandboxPreviews(agentIds);
+                            if (acpModelsEnabled && hostAcpModelsStale) void refetchAcpModels();
+                          }}
                           effectiveAgentId={effectiveAgentId}
                           agentLabel={agentLabel}
                           hasAgents={agentList.length > 0}

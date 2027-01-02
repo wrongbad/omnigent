@@ -333,6 +333,8 @@ _logger = logging.getLogger(__name__)
 _CLI_MODEL_CATALOG_TTL_S = 60.0
 # Shorter for ACP: an agent's default can follow the last model picked in a chat.
 _ACP_MODEL_CATALOG_TTL_S = 10.0
+# Under the server's 15 s wait, so a slow agent is reported and the picker asks again.
+_ACP_MODEL_OPTIONS_WAIT_S = 12.0
 _T = TypeVar("_T")
 
 
@@ -5658,8 +5660,8 @@ class HostProcess:
         """Return the catalog *harness*'s own program lists, sharing one run of it.
 
         Concurrent requests wait on the same run, and a successful listing is reused for
-        *ttl_s*. A failed or empty one isn't kept, so the next open
-        tries again, e.g. right after ``cursor-agent login``.
+        *ttl_s*. A failed one, or one with no choice in it, isn't
+        kept, so the next open tries again, e.g. right after ``cursor-agent login``.
 
         :param harness: The harness id, e.g. ``"cursor-native"`` or ``"acp:goose"``.
         :param list_models: Runs the program and returns its model options.
@@ -5675,7 +5677,7 @@ class HostProcess:
             self._cli_model_catalog_tasks[harness] = task
         # Shielded: one caller giving up must not cancel the run the others wait on.
         options = await asyncio.shield(task)
-        if options and self._cli_model_catalog_tasks.get(harness) is task:
+        if len(options) > 1 and self._cli_model_catalog_tasks.get(harness) is task:
             self._cli_model_catalogs[harness] = (time.monotonic() + ttl_s, options)
         return options
 
@@ -5686,10 +5688,20 @@ class HostProcess:
         from omnigent.inner.acp_model_catalog import list_acp_agent_models
 
         try:
-            models = await self._cli_model_catalog(
-                harness,
-                functools.partial(list_acp_agent_models, harness),
-                _ACP_MODEL_CATALOG_TTL_S,
+            models = await asyncio.wait_for(
+                self._cli_model_catalog(
+                    harness,
+                    functools.partial(list_acp_agent_models, harness),
+                    _ACP_MODEL_CATALOG_TTL_S,
+                ),
+                _ACP_MODEL_OPTIONS_WAIT_S,
+            )
+        except TimeoutError:
+            # The run goes on, and the next request joins it or reads its result.
+            return HostModelOptionsResultFrame(
+                request_id=request_id,
+                status="failed",
+                error="this agent is still listing its models",
             )
         except Exception as exc:  # no catalog, never a crash
             _logger.warning("Model catalog unavailable for %s", harness, exc_info=True)

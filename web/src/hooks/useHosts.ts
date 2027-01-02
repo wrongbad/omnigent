@@ -253,10 +253,10 @@ export function useHostModelOptions(
   hostId: string | null,
   harness: string,
   enabled = true,
-  { poll = true }: { poll?: boolean } = {},
+  { poll = true, retry = poll }: { poll?: boolean; retry?: boolean } = {},
 ) {
   const queryClient = useQueryClient();
-  const canRefresh = enabled && hostId !== null && poll;
+  const canRefresh = enabled && hostId !== null && retry;
   const server = getOmnigentServerIdentity();
   const pollerKey = JSON.stringify([hostId, harness, server]);
   // Only committed selections participate; suspended renders leave retries alone.
@@ -282,7 +282,7 @@ export function useHostModelOptions(
     // Poll the active picker for provider changes; inactive harnesses can
     // fetch eagerly without periodic refreshes or background retries.
     staleTime: 15_000,
-    refetchInterval: canRefresh ? 15_000 : false,
+    refetchInterval: canRefresh && poll ? 15_000 : false,
     ...(!poll && { refetchOnWindowFocus: false, refetchOnReconnect: false }),
     // Retry boot-probe races while any picker uses this catalog. Persistent
     // failures surface after bounded backoff (~22 s).

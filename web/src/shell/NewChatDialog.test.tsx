@@ -5354,7 +5354,20 @@ describe("NewChatLandingScreen", () => {
       // Each lookup starts the agent, so the open page must not repeat it.
       expect(useHostModelOptionsMock).toHaveBeenLastCalledWith("host_1", "acp:akin", true, {
         poll: false,
+        retry: true,
       });
+    });
+
+    it("asks the agent again when the picker opens on an old list", () => {
+      const refetch = vi.fn();
+      renderAcpLanding({ ...offered, isStale: false, refetch });
+      openAgentModels("a_acp");
+      expect(refetch).not.toHaveBeenCalled();
+      cleanup();
+
+      renderAcpLanding({ ...offered, isStale: true, refetch });
+      openAgentModels("a_acp");
+      expect(refetch).toHaveBeenCalled();
     });
 
     it("names the model even when the default row is picked", async () => {

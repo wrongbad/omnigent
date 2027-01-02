@@ -61,6 +61,8 @@ class EffortFamily(str, Enum):
     # The real codex process is the per-model authority on reasoning levels
     # (Sol reaches ``ultra``); the SDK codex wire caps at ``xhigh``.
     CODEX_NATIVE = "codex-native"
+    # The running agent advertises its own levels; they arrive with its model options.
+    AGENT = "agent"
 
 
 class ModelFamily(str, Enum):

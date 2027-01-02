@@ -1272,7 +1272,10 @@ def create_hosts_router(
         result = await _proxy_model_options(
             host_registry=host_registry,
             host_conn=conn,
-            harness=canonicalize_harness(harness) or harness,
+            # An ACP id keeps its slug, which names the configured agent to ask.
+            harness=harness
+            if harness.startswith("acp:")
+            else canonicalize_harness(harness) or harness,
         )
         if result.get("status") != "ok":
             raise HTTPException(

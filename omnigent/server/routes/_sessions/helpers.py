@@ -447,6 +447,7 @@ from omnigent.util.cost_plan import (
     reserved_cost_control_keys,
 )
 from omnigent.util.reasoning_effort import (
+    EFFORT_ORDER,
     EFFORT_VALUES,
     validate_effort,
 )
@@ -3265,11 +3266,19 @@ def _persist_external_model_options(
             continue
         seen.add(model_id)
         display = raw.get("displayName") if isinstance(raw, dict) else None
+        efforts = raw.get("supportedReasoningEfforts") if isinstance(raw, dict) else None
+        offered = {
+            row.get("reasoningEffort")
+            for row in (efforts if isinstance(efforts, list) else ())
+            if isinstance(row, dict) and isinstance(row.get("reasoningEffort"), str)
+        }
+        levels = [{"reasoningEffort": level} for level in EFFORT_ORDER if level in offered]
         options.append(
             {
                 "id": model_id,
                 "displayName": display if isinstance(display, str) and display else model_id,
                 "isDefault": bool(raw.get("isDefault", False)) if isinstance(raw, dict) else False,
+                **({"supportedReasoningEfforts": levels} if levels else {}),
             }
         )
     if _pushed_model_options_cache.get(session_id) == options:

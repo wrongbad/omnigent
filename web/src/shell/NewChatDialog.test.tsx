@@ -5287,7 +5287,7 @@ describe("NewChatLandingScreen", () => {
     ["Grok Build", "grok"],
     ["Jcode", "jcode"],
     ["Kilocode", "acp:kilocode"],
-  ])("preserves %s's Agent Harness setting under Other", async (label, harness) => {
+  ])("offers %s no other harness to run on", async (label, harness) => {
     const agentLabels = await import("@/lib/agentLabels");
     const catalog = vi.spyOn(agentLabels, "useBrainHarnessLabels").mockReturnValue({
       ...agentLabels.BRAIN_HARNESS_LABELS,
@@ -5305,18 +5305,141 @@ describe("NewChatLandingScreen", () => {
           skills: [],
         },
       ]);
+      mockModelQueries(() => DISABLED_QUERY_RESULT);
+      // A pick saved while the menu still offered other harnesses no longer applies.
+      writeLastHarness("a_acp", "codex");
+      authenticatedFetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "conv_acp" }),
+      } as Response);
       renderLanding();
-      openAgentConfig("a_acp");
-      expect(screen.getByTestId("new-chat-landing-config-harness")).toHaveTextContent(label);
-      expect(screen.queryByTestId("new-chat-landing-permission-chip")).toBeNull();
-      pickSelectOption("new-chat-landing-config-harness", "Codex");
-      saveConfig();
-      openAgentConfig("a_acp");
-      expect(screen.getByTestId("new-chat-landing-config-harness")).toHaveTextContent("Codex");
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent(label);
+      expect(screen.queryByTestId("new-chat-landing-agent-config-a_acp")).toBeNull();
+      const { body } = await submitAndReadBody();
+      expect(body.harness_override).toBeUndefined();
     } finally {
       cleanup();
       catalog.mockRestore();
     }
+  });
+
+  describe("with a configured ACP agent", () => {
+    const supportedReasoningEfforts = [{ reasoningEffort: "low" }, { reasoningEffort: "high" }];
+    const acpModels = [
+      { id: "work/big", displayName: "Big", isDefault: true, supportedReasoningEfforts },
+      { id: "work/small", displayName: "Small", supportedReasoningEfforts },
+    ];
+    const renderAcpLanding = (result: Partial<ReturnType<typeof useHostModelOptions>>) => {
+      mockAgents([testAgent("a_acp", "akin", { display_name: "Akin", harness: "acp:akin" })]);
+      mockModelQueries((harness) => (harness === "acp:akin" ? result : DISABLED_QUERY_RESULT));
+      authenticatedFetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "conv_acp" }),
+      } as Response);
+      return renderLanding();
+    };
+    const offered = { ...SUCCESS_QUERY_STATE, data: acpModels } as Partial<
+      ReturnType<typeof useHostModelOptions>
+    >;
+
+    it("starts the chat with a model the agent lists, and remembers it", async () => {
+      const { unmount } = renderAcpLanding(offered);
+      const picker = () => screen.getByTestId("new-chat-landing-agent-select");
+      expect(picker()).toHaveTextContent("Big");
+      openAgentModels("a_acp");
+      pickPrimaryOption("model", "Small");
+      closeMenu();
+      unmount();
+      resetLandingDraft();
+
+      renderAcpLanding(offered);
+      expect(picker()).toHaveTextContent("Small");
+      const { body } = await submitAndReadBody();
+      expect(body.model_override).toBe("work/small");
+      // Each lookup starts the agent, so the open page must not repeat it.
+      expect(useHostModelOptionsMock).toHaveBeenLastCalledWith("host_1", "acp:akin", true, {
+        poll: false,
+        retry: true,
+      });
+    });
+
+    it("starts the chat with a reasoning effort the agent offers, and remembers it", async () => {
+      const { unmount } = renderAcpLanding(offered);
+      openAgentModels("a_acp");
+      expect(screen.queryByTestId("new-chat-landing-config-harness")).toBeNull();
+      fireEvent.click(screen.getByTestId("new-chat-landing-agent-effort-high"));
+      closeMenu();
+      unmount();
+      resetLandingDraft();
+
+      renderAcpLanding(offered);
+      const { body } = await submitAndReadBody();
+      expect(body.reasoning_effort).toBe("high");
+    });
+
+    it("lists its models at full height above the harness choices of an agent using it", async () => {
+      const agentLabels = await import("@/lib/agentLabels");
+      const labels = vi.spyOn(agentLabels, "useBrainHarnessLabels").mockReturnValue({
+        ...agentLabels.BRAIN_HARNESS_LABELS,
+        "acp:akin": "Akin",
+      });
+      try {
+        writeLastHarness("a_polly", "acp:akin");
+        localStorage.setItem(LAST_AGENT_KEY, "a_polly");
+        mockAgents([
+          testAgent("a_polly", "polly", { display_name: "Polly", harness: "claude-sdk" }),
+        ]);
+        mockModelQueries((harness) => (harness === "acp:akin" ? offered : DISABLED_QUERY_RESULT));
+        renderLanding();
+        openAgentModels("a_polly");
+        const models = screen.getByTestId("new-chat-landing-agent-models");
+        const harnesses = screen.getByTestId("new-chat-landing-config-harness");
+        expect(models.compareDocumentPosition(harnesses)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+        expect(models).toHaveClass("shrink-0");
+      } finally {
+        cleanup();
+        labels.mockRestore();
+      }
+    });
+
+    it("asks the agent again when the picker opens on an old list", () => {
+      const refetch = vi.fn();
+      renderAcpLanding({ ...offered, isStale: false, refetch });
+      openAgentModels("a_acp");
+      expect(refetch).not.toHaveBeenCalled();
+      cleanup();
+
+      renderAcpLanding({ ...offered, isStale: true, refetch });
+      openAgentModels("a_acp");
+      expect(refetch).toHaveBeenCalled();
+    });
+
+    it("names the model even when the default row is picked", async () => {
+      renderAcpLanding(offered);
+      openAgentModels("a_acp");
+      pickPrimaryOption("model", "Big");
+      closeMenu();
+      const { body } = await submitAndReadBody();
+      expect(body.model_override).toBe("work/big");
+    });
+
+    it("sends no model when the agent's list is unavailable", async () => {
+      localStorage.setItem(
+        HARNESS_OPTIONS_KEY,
+        JSON.stringify({ "acp:akin": { model: "work/small" } }),
+      );
+      renderAcpLanding({
+        ...SUCCESS_QUERY_STATE,
+        status: "error",
+        isError: true,
+        isSuccess: false,
+        data: undefined,
+        error: new Error("unsupported"),
+      } as Partial<ReturnType<typeof useHostModelOptions>>);
+      expect(screen.queryByText("Models unavailable")).toBeNull();
+      const { body } = await submitAndReadBody();
+      expect(body.model_override).toBeUndefined();
+    });
   });
 
   it.each([

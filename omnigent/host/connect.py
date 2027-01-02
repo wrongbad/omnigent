@@ -28,7 +28,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -312,7 +312,6 @@ from omnigent.util.ws_proxy import (
 from omnigent.version import VERSION
 
 if TYPE_CHECKING:
-    from omnigent.harnesses.cursor_native.main import CursorModelOption
     from omnigent.host.chrome_browser_host import ChromeBrowserHost
     from omnigent.host.chrome_profile_setup import ChromeProfileSetup, SetupOutcome
     from omnigent.host.chrome_sign_in_copy import SignInCopier
@@ -331,7 +330,11 @@ _LEGACY_SERVER_CREATE_BUDGET_S = 140.0
 _logger = logging.getLogger(__name__)
 
 # How long one ``cursor-agent models`` listing serves New Chat pickers on this host.
-_CURSOR_MODEL_CATALOG_TTL_S = 60.0
+_CLI_MODEL_CATALOG_TTL_S = 60.0
+# Shorter for ACP: an agent's default can follow the last model picked in a chat.
+_ACP_MODEL_CATALOG_TTL_S = 10.0
+# Under the server's 15 s wait, so a slow agent is reported and the picker asks again.
+_ACP_MODEL_OPTIONS_WAIT_S = 12.0
 _T = TypeVar("_T")
 
 
@@ -1810,8 +1813,9 @@ class HostProcess:
         self._model_options_prewarm_task: asyncio.Task[bool] | None = None
         # One ``cursor-agent models`` run serves every picker open at once, and a
         # good listing is reused briefly; failures are never kept.
-        self._cursor_model_catalog_task: asyncio.Task[list[CursorModelOption]] | None = None
-        self._cursor_model_catalog: tuple[float, list[CursorModelOption]] | None = None
+        # Catalogs read by running the harness's own program, by harness id.
+        self._cli_model_catalog_tasks: dict[str, asyncio.Task[list[dict[str, object]]]] = {}
+        self._cli_model_catalogs: dict[str, tuple[float, list[dict[str, object]]]] = {}
         # Discovery belongs to the daemon so connection retries share one
         # in-flight probe and registration waits for bounded discovery.
         self._capability_init_task: asyncio.Task[None] | None = None
@@ -5647,30 +5651,66 @@ class HostProcess:
         routable = list(config.routable_models) if config is not None else []
         return ModelOptionsResult(models=rows, routable_models=routable)
 
-    async def _cursor_cli_model_catalog(
-        self, list_models: Callable[[], list[CursorModelOption]]
-    ) -> list[CursorModelOption]:
-        """Return this host's Cursor catalog, sharing one ``cursor-agent models`` run.
+    async def _cli_model_catalog(
+        self,
+        harness: str,
+        list_models: Callable[[], Awaitable[list[dict[str, object]]]],
+        ttl_s: float = _CLI_MODEL_CATALOG_TTL_S,
+    ) -> list[dict[str, object]]:
+        """Return the catalog *harness*'s own program lists, sharing one run of it.
 
         Concurrent requests wait on the same run, and a successful listing is reused for
-        :data:`_CURSOR_MODEL_CATALOG_TTL_S`. A failed run raises to every waiter and isn't kept,
-        so the next open tries again, e.g. right after ``cursor-agent login``.
+        *ttl_s*. A failed one, or one with no choice in it, isn't
+        kept, so the next open tries again, e.g. right after ``cursor-agent login``.
 
-        :param list_models: Runs the CLI and returns its model options.
+        :param harness: The harness id, e.g. ``"cursor-native"`` or ``"acp:goose"``.
+        :param list_models: Runs the program and returns its model options.
+        :param ttl_s: Seconds to reuse a listing for.
         :returns: The model options, e.g. ``[{"id": "composer-2.5", ...}]``.
         """
-        cached = self._cursor_model_catalog
+        cached = self._cli_model_catalogs.get(harness)
         if cached is not None and time.monotonic() < cached[0]:
             return cached[1]
-        task = self._cursor_model_catalog_task
+        task = self._cli_model_catalog_tasks.get(harness)
         if task is None or task.done():
-            task = asyncio.ensure_future(asyncio.to_thread(list_models))
-            self._cursor_model_catalog_task = task
+            task = asyncio.ensure_future(list_models())
+            self._cli_model_catalog_tasks[harness] = task
         # Shielded: one caller giving up must not cancel the run the others wait on.
         options = await asyncio.shield(task)
-        if self._cursor_model_catalog_task is task:
-            self._cursor_model_catalog = (time.monotonic() + _CURSOR_MODEL_CATALOG_TTL_S, options)
+        if len(options) > 1 and self._cli_model_catalog_tasks.get(harness) is task:
+            self._cli_model_catalogs[harness] = (time.monotonic() + ttl_s, options)
         return options
+
+    async def _acp_model_options_result(
+        self, request_id: str, harness: str
+    ) -> HostModelOptionsResultFrame:
+        """Preview a configured ACP agent's picker by asking the agent itself."""
+        from omnigent.inner.acp_model_catalog import list_acp_agent_models
+
+        try:
+            models = await asyncio.wait_for(
+                self._cli_model_catalog(
+                    harness,
+                    functools.partial(list_acp_agent_models, harness),
+                    _ACP_MODEL_CATALOG_TTL_S,
+                ),
+                _ACP_MODEL_OPTIONS_WAIT_S,
+            )
+        except TimeoutError:
+            # The run goes on, and the next request joins it or reads its result.
+            return HostModelOptionsResultFrame(
+                request_id=request_id,
+                status="failed",
+                error="this agent is still listing its models",
+            )
+        except Exception as exc:  # no catalog, never a crash
+            _logger.warning("Model catalog unavailable for %s", harness, exc_info=True)
+            return HostModelOptionsResultFrame(
+                request_id=request_id,
+                status="failed",
+                error=f"could not list this agent's models: {exc}",
+            )
+        return HostModelOptionsResultFrame(request_id=request_id, status="ok", models=models)
 
     async def _cursor_model_options_result(
         self,
@@ -5682,11 +5722,17 @@ class HostProcess:
         Same discovery and base ids as the in-session picker; a pick is a valid ``--model``."""
         from omnigent.harnesses.cursor_native.main import list_cursor_cli_model_options
 
+        def _cursor_model_rows() -> list[dict[str, object]]:
+            return [dict(option) for option in list_cursor_cli_model_options()]
+
         def failed(error: str) -> HostModelOptionsResultFrame:
             return HostModelOptionsResultFrame(request_id=request_id, status="failed", error=error)
 
         try:
-            options = await self._cursor_cli_model_catalog(list_cursor_cli_model_options)
+            options = await self._cli_model_catalog(
+                "cursor-native",
+                functools.partial(asyncio.to_thread, _cursor_model_rows),
+            )
         except click.ClickException as exc:
             # A missing optional CLI is an expected picker result, not a host fault.
             return failed(str(exc))
@@ -5702,12 +5748,11 @@ class HostProcess:
         except Exception:
             _logger.warning("Cursor model catalog unavailable", exc_info=True)
             return failed("failed to resolve Cursor model options")
-        models: list[dict[str, object]] = [dict(option) for option in options]
         return HostModelOptionsResultFrame(
             request_id=request_id,
             status="ok",
-            models=with_source(models),
-            routable_models=[option["id"] for option in options],
+            models=with_source(options),
+            routable_models=[str(option["id"]) for option in options],
         )
 
     async def _handle_model_options(
@@ -5722,6 +5767,9 @@ class HostProcess:
         resolves its own catalog at launch, and the in-session picker
         re-reads that authoritative snapshot after bind.
         """
+        if frame.harness.startswith("acp:"):
+            # Canonical ids drop the slug that says which configured agent to ask.
+            return await self._acp_model_options_result(frame.request_id, frame.harness)
         harness = canonicalize_harness(frame.harness) or frame.harness
         with_source = functools.partial(_with_model_configuration_source, harness=harness)
         if harness == "codex-native":

@@ -250,6 +250,8 @@ def test_efforts_for_harness_distinguishes_unsupported_from_unknown() -> None:
     # at ultra to Codex's default before its first turn.
     assert efforts_for_harness("codex-native") == CODEX_NATIVE_EFFORTS
     assert efforts_for_harness("codex") == CODEX_EFFORTS
+    # An ACP agent names its own levels, so any canonical one may reach it.
+    assert efforts_for_harness("acp:some-agent") == EFFORT_VALUES
     # Known, but declared EffortFamily.NONE.
     assert efforts_for_harness("opencode-native") == frozenset()
     # Not in the registry at all — unclassifiable, not unsupported.

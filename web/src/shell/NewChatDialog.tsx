@@ -334,7 +334,9 @@ import {
   smartRoutingUnavailableReason,
   type SmartRoutingUnavailableCause,
 } from "@/lib/smartRoutingAvailability";
+import { agentEffortLevels } from "@/lib/composerCapabilities";
 import {
+  isAcpHarnessAgent,
   isBuiltInGenie,
   partitionAgentsByKind,
   partitionPickerEntries,
@@ -1321,6 +1323,8 @@ function agentHasAdvancedSettings(
   return (
     agent?.harness != null &&
     agent.harness in brainHarnessLabels &&
+    // An ACP agent is its own harness, so it has no other to switch to.
+    !isAcpHarnessAgent(agent) &&
     !nativeAgentHasCapability(agent, "permissionMode") &&
     !nativeAgentHasCapability(agent, "approvalMode") &&
     !nativeAgentHasCapability(agent, "cursorMode") &&
@@ -4142,8 +4146,13 @@ function NewChatLandingContent({
     const unavailableReason = harnessUnavailableReasonOnHost(harness, selectedHost);
     return unavailableReason !== null && unavailableReason !== "cli-unresponsive";
   };
+  // A configured ACP agent lists its own models, once the host has asked it.
+  const acpHarness =
+    selectedNativeHarness === null && effectiveHarness?.startsWith("acp:") && !sandboxSelected
+      ? effectiveHarness
+      : null;
   const canLoadHostModels = (harness: string) =>
-    selectedNativeHarness === harness &&
+    (selectedNativeHarness ?? acpHarness) === harness &&
     hostSelected &&
     selectedHost?.status === "online" &&
     !hostModelsBlocked(harness);
@@ -4231,6 +4240,24 @@ function NewChatLandingContent({
   } = useHostModelOptions(selectedHostId, "devin-native", canLoadHostModels("devin-native"), {
     poll: selectedNativeHarness === "devin-native",
   });
+  // Each lookup starts the agent, so this one asks again when the picker opens, not on a timer.
+  const acpModelsEnabled = acpHarness !== null && canLoadHostModels(acpHarness);
+  const {
+    data: hostAcpModelOptions,
+    isLoading: hostAcpModelsLoading,
+    isStale: hostAcpModelsStale,
+    refetch: refetchAcpModels,
+  } = useHostModelOptions(selectedHostId, acpHarness ?? "acp", acpModelsEnabled, {
+    poll: false,
+    retry: true,
+  });
+  const acpModelOptions = useMemo(
+    () => (acpHarness !== null ? (hostAcpModelOptions ?? []) : []),
+    [acpHarness, hostAcpModelOptions],
+  );
+  // An agent that offers no models, or a host that can't ask it, shows no picker.
+  const acpModelsOffered =
+    acpHarness !== null && (hostAcpModelsLoading || acpModelOptions.length > 0);
   const previewHarness = selectedNativeHarness ?? pickedHarness ?? selectedAgent?.harness ?? null;
   const previewSandboxProvider =
     sandboxProvider ?? (info !== "loading" ? info.sandbox_provider : null);
@@ -4500,7 +4527,7 @@ function NewChatLandingContent({
     return rest;
   }, [brainHarnessLabelsAll, brainRoutable]);
   const isEntryConfigurable = (agent: AvailableAgent) =>
-    (sandboxHasModelCatalog && agent.id === effectiveAgentId) ||
+    ((sandboxHasModelCatalog || acpModelsOffered) && agent.id === effectiveAgentId) ||
     nativeAgentHasModelSettings(agent) ||
     agentHasAdvancedSettings(agent, brainHarnessLabelsAll);
   // Only an eligible harness can display active per-turn Smart Routing.
@@ -4672,11 +4699,32 @@ function NewChatLandingContent({
         devinPermissionMode;
       return [{ label: "Permission mode", value: devinValue }, ...routingRow];
     }
+    const pickedAcpRow = acpModelOptions.find((option) => option.id === pickedModel);
+    const acpModelRows =
+      acpModelOptions.length > 0 && !routingOn
+        ? [
+            {
+              label: "Model",
+              value: pickedAcpRow
+                ? nativeModelLabel(pickedAcpRow)
+                : defaultModelLabel(acpModelOptions),
+            },
+            ...(pickedEffort
+              ? [{ label: "Effort", value: normalizeEffortLabel(pickedEffort) }]
+              : []),
+          ]
+        : [];
     if (selectedAgent?.harness != null && selectedAgent.harness in brainHarnessLabelsAll) {
       const active = pickedHarness ?? selectedAgent.harness;
-      return [{ label: "SDK", value: brainHarnessLabelsAll[active] ?? active }, ...routingRow];
+      // An ACP agent is its own harness; naming it twice would hide its model.
+      const namesItself = acpModelRows.length > 0 && isAcpHarnessAgent(selectedAgent);
+      return [
+        ...(namesItself ? [] : [{ label: "SDK", value: brainHarnessLabelsAll[active] ?? active }]),
+        ...acpModelRows,
+        ...routingRow,
+      ];
     }
-    return routingRow;
+    return [...acpModelRows, ...routingRow];
   }, [
     sandboxHasModelCatalog,
     sandboxCatalog,
@@ -4699,6 +4747,7 @@ function NewChatLandingContent({
     codexModelOptions,
     piModelOptions,
     cursorModelOptions,
+    acpModelOptions,
     pickedEffort,
     permissionMode,
     approvalMode,
@@ -4733,7 +4782,7 @@ function NewChatLandingContent({
             ? cursorModelOptions
             : selectedNativeHarness === "codex-native"
               ? codexModelOptions
-              : [];
+              : acpModelOptions;
   const pickerModelsLoading =
     sandboxCatalogPending ||
     (!sandboxSelected &&
@@ -4748,7 +4797,7 @@ function NewChatLandingContent({
               ? hostDevinModelsLoading
               : selectedNativeHarness === "cursor-native"
                 ? hostCursorModelsLoading
-                : false));
+                : acpHarness !== null && hostAcpModelsLoading));
   const pickerModelsError = sandboxSelected
     ? sandboxCatalogError || sandboxDefaultCatalogError
       ? new Error((sandboxCatalogError ?? sandboxDefaultCatalogError)!)
@@ -4888,7 +4937,12 @@ function NewChatLandingContent({
         value,
         label: normalizeEffortLabel(value),
       }))
-    : (nativeEffortOptions(selectedNativeHarness, pickerModelOptions, pickedModel) ?? []);
+    : acpHarness !== null
+      ? agentEffortLevels(acpModelOptions, pickedModel).map((value) => ({
+          value,
+          label: normalizeEffortLabel(value),
+        }))
+      : (nativeEffortOptions(selectedNativeHarness, pickerModelOptions, pickedModel) ?? []);
   const rememberPickerOptions = (harness: string, options: HarnessOptions) => {
     const picked = pickedOptionKeysRef.current.get(harness) ?? new Set<string>();
     for (const key of Object.keys(options)) picked.add(key);
@@ -4909,7 +4963,7 @@ function NewChatLandingContent({
   };
   const selectPickerModel = (model: string) => {
     const selectionHarness =
-      selectedNativeHarness ?? (sandboxHasModelCatalog ? previewHarness : null);
+      selectedNativeHarness ?? acpHarness ?? (sandboxHasModelCatalog ? previewHarness : null);
     if (!selectionHarness) return;
     // Every model-picker commit also settles the effort (routing and Fusion clear it).
     userPickedModelRef.current = true;
@@ -4956,7 +5010,7 @@ function NewChatLandingContent({
   };
   const selectPickerEffort = (effort: string) => {
     const selectionHarness =
-      selectedNativeHarness ?? (sandboxHasModelCatalog ? previewHarness : null);
+      selectedNativeHarness ?? acpHarness ?? (sandboxHasModelCatalog ? previewHarness : null);
     if (!selectionHarness) return;
     const picked = effort === EFFORT_SELECT_NONE ? "" : effort;
     userPickedEffortRef.current = true;
@@ -5018,6 +5072,7 @@ function NewChatLandingContent({
     supportsModelPicker ||
     supportsPermissionMode ||
     supportsDevinMode ||
+    acpModelsOffered ||
     selectedNativeHarness === "codex-native"
       ? {
           testId: "new-chat-landing-agent-models",
@@ -5076,7 +5131,11 @@ function NewChatLandingContent({
               // through MODEL_SELECT_DEFAULT would hide them).
               onSelect: option.fusion
                 ? () => selectFusionModel(option.fusion!.default)
-                : () => selectPickerModel(option.isDefault ? MODEL_SELECT_DEFAULT : option.id),
+                : () =>
+                    // An ACP agent's default can move, so picking its row names the model.
+                    selectPickerModel(
+                      option.isDefault && acpHarness === null ? MODEL_SELECT_DEFAULT : option.id,
+                    ),
               testId: `new-chat-landing-agent-model-${option.id}`,
               title: nativeModelTooltip(option),
               className: "whitespace-normal break-words [&>span:last-child]:min-w-0",
@@ -5207,6 +5266,7 @@ function NewChatLandingContent({
               : undefined
           }
           models={modelSection}
+          modelsFirst={acpHarness !== null && selectedAgentHasAdvancedSettings}
           efforts={effortSection}
           extra={fusionSections}
         />
@@ -5223,7 +5283,8 @@ function NewChatLandingContent({
     [...harnessEntries, ...agentEntries].map((agent) => {
       const native = nativeCodingAgentForAvailableAgent(agent);
       if (!native) {
-        const harness = agent.id === effectiveAgentId ? pickedHarness : readLastHarness(agent.id);
+        const lastHarness = isAcpHarnessAgent(agent) ? null : readLastHarness(agent.id);
+        const harness = agent.id === effectiveAgentId ? pickedHarness : lastHarness;
         return [agent.id, brainHarnessLabelsAll[harness ?? agent.harness ?? ""] ?? "Default"];
       }
       const saved = readRememberedHarnessOptions(native.harness);
@@ -5458,7 +5519,7 @@ function NewChatLandingContent({
             ? cursorModelOptions
             : selectedNativeHarness === "codex-native"
               ? codexModelOptions
-              : [];
+              : acpModelOptions;
   const projectDefaultModelValid =
     projectDefaultModel != null && projectModelVocab.some((m) => m.id === projectDefaultModel)
       ? projectDefaultModel
@@ -5637,6 +5698,31 @@ function NewChatLandingContent({
     codexModelOptions,
     piModelOptions,
     cursorModelOptions,
+    projectDefaultModel,
+    projectDefaultEffort,
+    readRememberedHarnessOptions,
+  ]);
+  useEffect(() => {
+    if (acpHarness === null) return;
+    const edited =
+      pickerEdits?.agentId === effectiveAgentId && pickerEdits.harness === acpHarness
+        ? pickerEdits.options
+        : {};
+    const saved = { ...readRememberedHarnessOptions(acpHarness), ...edited };
+    const candidates = [userPickedModelRef.current ? null : projectDefaultModel, saved.model];
+    const offered = candidates.find((id) => acpModelOptions.some((option) => option.id === id));
+    setPickedModel(offered ?? "");
+    const effortLevels = agentEffortLevels(acpModelOptions, offered ?? "");
+    const effortCandidates = [
+      userPickedEffortRef.current ? null : projectDefaultEffort,
+      saved.effort,
+    ];
+    setPickedEffort(effortCandidates.find((level) => level && effortLevels.includes(level)) ?? "");
+    // As above: seeds on harness, catalog and project default changes, not on each edit.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    acpHarness,
+    acpModelOptions,
     projectDefaultModel,
     projectDefaultEffort,
     readRememberedHarnessOptions,
@@ -5877,6 +5963,11 @@ function NewChatLandingContent({
     setPickedHarness(null);
     _setCostControlMode(null);
   }, [info, smartRoutingEnabled, pickedHarness]);
+  // An ACP agent runs on its own harness, whatever an earlier visit picked for it.
+  const acpAgentSelected = isAcpHarnessAgent(selectedAgent);
+  useEffect(() => {
+    if (acpAgentSelected && pickedHarness !== null) setPickedHarness(null);
+  }, [acpAgentSelected, pickedHarness]);
   // Curation replaced the remembered agent: re-seed brain and cost control
   // from the agent that runs.
   useEffect(() => {
@@ -7167,7 +7258,8 @@ function NewChatLandingContent({
       (sandboxHasModelCatalog ||
         nativeAgentHasCapability(agent, "modelPicker") ||
         nativeHarness === "codex-native" ||
-        nativeHarness === "devin-native") &&
+        nativeHarness === "devin-native" ||
+        acpModelOptions.some((option) => option.id === submittedModel)) &&
       submittedModel
         ? submittedModel
         : null;
@@ -7178,7 +7270,9 @@ function NewChatLandingContent({
         nativeAgentHasCapability(agent, "permissionMode") ||
         selectedNativeHarness === "pi-native" ||
         nativeHarness === "codex-native" ||
-        nativeHarness === "devin-native") &&
+        nativeHarness === "devin-native" ||
+        (acpHarness !== null &&
+          pickerEffortOptions.some((option) => option.value === pickedEffort))) &&
       pickedEffort
         ? pickedEffort
         : null;
@@ -9318,7 +9412,10 @@ function NewChatLandingContent({
                           agentEntries={agentEntries}
                           harnessEntries={harnessEntries}
                           blockedReasons={sandboxSelected ? sandboxBlockedReasons : undefined}
-                          onPrefetchEntries={prefetchSandboxPreviews}
+                          onPrefetchEntries={(agentIds) => {
+                            prefetchSandboxPreviews(agentIds);
+                            if (acpModelsEnabled && hostAcpModelsStale) void refetchAcpModels();
+                          }}
                           effectiveAgentId={effectiveAgentId}
                           agentLabel={agentLabel}
                           hasAgents={agentList.length > 0}

@@ -1131,6 +1131,68 @@ async def test_cursor_model_pickers_share_one_cli_run(
     assert together[0].models == together[1].models == later.models
 
 
+async def test_handle_model_options_asks_the_selected_acp_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each ACP agent is asked by its own id; only a list with a choice in it is reused."""
+    from omnigent.inner import acp_model_catalog
+
+    listed: dict[str, list[dict[str, object]]] = {
+        "acp:one": [{"id": "big"}, {"id": "small"}],
+        "acp:two": [{"id": "big"}],
+    }
+    asked: list[str] = []
+
+    async def list_models(harness: str) -> list[dict[str, object]]:
+        asked.append(harness)
+        if harness not in listed:
+            raise ValueError("no such agent")
+        return listed[harness]
+
+    monkeypatch.setattr(acp_model_catalog, "list_acp_agent_models", list_models)
+    host = _make_host_process()
+
+    async def ask(harness: str) -> HostModelOptionsResultFrame:
+        return await host._handle_model_options(
+            HostModelOptionsFrame(request_id="req_acp", harness=harness)
+        )
+
+    assert [(await ask("acp:one")).models for _ in range(2)] == [listed["acp:one"]] * 2
+    assert [(await ask("acp:two")).models for _ in range(2)] == [listed["acp:two"]] * 2
+    assert asked == ["acp:one", "acp:two", "acp:two"]
+    failed = await ask("acp:three")
+    assert (failed.status, failed.error) == (
+        "failed",
+        "could not list this agent's models: no such agent",
+    )
+
+
+async def test_slow_acp_agent_is_asked_once_while_the_picker_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A picker that gave up waiting joins the same run when it asks again."""
+    from omnigent.host import connect
+    from omnigent.inner import acp_model_catalog
+
+    answer, asked = asyncio.Event(), []
+
+    async def list_models(harness: str) -> list[dict[str, object]]:
+        asked.append(harness)
+        await answer.wait()
+        return [{"id": "big"}, {"id": "small"}]
+
+    monkeypatch.setattr(acp_model_catalog, "list_acp_agent_models", list_models)
+    monkeypatch.setattr(connect, "_ACP_MODEL_OPTIONS_WAIT_S", 0.01)
+    host = _make_host_process()
+    frame = HostModelOptionsFrame(request_id="req_acp", harness="acp:slow")
+
+    first = await host._handle_model_options(frame)
+    assert (first.status, first.error) == ("failed", "this agent is still listing its models")
+    answer.set()
+    assert len((await host._handle_model_options(frame)).models) == 2
+    assert asked == ["acp:slow"]
+
+
 async def test_handle_model_options_missing_cursor_cli_is_quiet(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,

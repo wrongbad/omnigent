@@ -2,7 +2,11 @@ import type { NativeModelOption } from "./types";
 import { nativeCodingAgentForHarness } from "./nativeCodingAgents";
 import { codexEffortLevelsForModel } from "./codexNativeModels";
 import { findModelLabelOption } from "./composerModelLabel";
-import { effortLevelsForFamily, supportsEffortControl } from "./sessionCapabilities";
+import {
+  AGENT_EFFORT_FAMILY,
+  effortLevelsForFamily,
+  supportsEffortControl,
+} from "./sessionCapabilities";
 
 const EFFORT_LEVELS = ["low", "medium", "high"] as const;
 
@@ -72,6 +76,15 @@ export function sdkEffortFamilyForHarness(
   return harness && !nativeCodingAgentForHarness(harness) ? (families[harness] ?? null) : null;
 }
 
+/** Levels an ACP agent reports; an unlisted model shows the agent's first row's levels. */
+export function agentEffortLevels(
+  options: readonly NativeModelOption[],
+  model: string | null,
+): readonly string[] {
+  const listed = options.some((option) => option.id === model) ? model : options[0]?.id;
+  return codexEffortLevelsForModel(options, listed);
+}
+
 export function effortLevelsForConv(
   conv:
     | {
@@ -95,6 +108,8 @@ export function effortLevelsForConv(
     case "pi-native-ui":
       return PI_NATIVE_EFFORT_LEVELS;
     default:
+      if (effortFamily === AGENT_EFFORT_FAMILY)
+        return agentEffortLevels(codexModelOptions, currentModel);
       // A non-native harness offers its declared family's ladder (claude-sdk →
       // anthropic, codex → openai); with no family the shared default holds.
       return effortFamily ? effortLevelsForFamily(effortFamily) : EFFORT_LEVELS;

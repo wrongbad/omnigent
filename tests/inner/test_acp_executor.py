@@ -258,6 +258,45 @@ def test_model_options_flatten_grouped_config_options_and_mark_the_default() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("levels", "reset"), [(["default", "low", "high"], "default"), (["low", "high"], "low")]
+)
+async def test_effort_follows_each_turn_and_returns_to_the_agents_default(levels, reset) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+
+    def options(effort: str) -> list[dict]:
+        choices = [{"value": level, "name": level} for level in levels]
+        return [
+            {"id": "model", "currentValue": "m", "options": [{"value": "m", "name": "M"}]},
+            {
+                "id": "thinking",
+                "category": "thought_level",
+                "currentValue": effort,
+                "options": choices,
+            },
+        ]
+
+    ex._note_config_options(options(reset))
+    assert ex._model_options()[0]["supportedReasoningEfforts"] == [
+        {"reasoningEffort": "low"},
+        {"reasoningEffort": "high"},
+    ]
+    sent: list[str] = []
+
+    async def fake_rpc(method, params, timeout=30.0):
+        assert (method, params["configId"]) == ("session/set_config_option", "thinking")
+        sent.append(params["value"])
+        return {"result": {"configOptions": options(params["value"])}}
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    for effort in (None, "high", "high", "max", None):
+        extra = {"reasoning_effort": effort} if effort else {}
+        await ex._select_turn_effort("s1", ExecutorConfig(extra=extra))
+    # "max" isn't offered, so that turn keeps the current effort.
+    assert sent == ["high", reset]
+
+
+@pytest.mark.asyncio
 async def test_initialize_skips_authenticate_without_auth_methods() -> None:
     ex = AcpExecutor(AcpAgentConfig(command="x"))
     calls: list[str] = []

@@ -334,7 +334,9 @@ import {
   smartRoutingUnavailableReason,
   type SmartRoutingUnavailableCause,
 } from "@/lib/smartRoutingAvailability";
+import { agentEffortLevels } from "@/lib/composerCapabilities";
 import {
+  isAcpHarnessAgent,
   isBuiltInGenie,
   partitionAgentsByKind,
   partitionPickerEntries,
@@ -1321,6 +1323,8 @@ function agentHasAdvancedSettings(
   return (
     agent?.harness != null &&
     agent.harness in brainHarnessLabels &&
+    // An ACP agent is its own harness, so it has no other to switch to.
+    !isAcpHarnessAgent(agent) &&
     !nativeAgentHasCapability(agent, "permissionMode") &&
     !nativeAgentHasCapability(agent, "approvalMode") &&
     !nativeAgentHasCapability(agent, "cursorMode") &&
@@ -4705,15 +4709,17 @@ function NewChatLandingContent({
                 ? nativeModelLabel(pickedAcpRow)
                 : defaultModelLabel(acpModelOptions),
             },
+            ...(pickedEffort
+              ? [{ label: "Effort", value: normalizeEffortLabel(pickedEffort) }]
+              : []),
           ]
         : [];
     if (selectedAgent?.harness != null && selectedAgent.harness in brainHarnessLabelsAll) {
       const active = pickedHarness ?? selectedAgent.harness;
-      const sdkLabel = brainHarnessLabelsAll[active] ?? active;
-      // An ACP agent that is its own harness would name itself twice and hide its model.
-      const namesItself = acpModelRows.length > 0 && sdkLabel === selectedAgent.display_name;
+      // An ACP agent is its own harness; naming it twice would hide its model.
+      const namesItself = acpModelRows.length > 0 && isAcpHarnessAgent(selectedAgent);
       return [
-        ...(namesItself ? [] : [{ label: "SDK", value: sdkLabel }]),
+        ...(namesItself ? [] : [{ label: "SDK", value: brainHarnessLabelsAll[active] ?? active }]),
         ...acpModelRows,
         ...routingRow,
       ];
@@ -4931,7 +4937,12 @@ function NewChatLandingContent({
         value,
         label: normalizeEffortLabel(value),
       }))
-    : (nativeEffortOptions(selectedNativeHarness, pickerModelOptions, pickedModel) ?? []);
+    : acpHarness !== null
+      ? agentEffortLevels(acpModelOptions, pickedModel).map((value) => ({
+          value,
+          label: normalizeEffortLabel(value),
+        }))
+      : (nativeEffortOptions(selectedNativeHarness, pickerModelOptions, pickedModel) ?? []);
   const rememberPickerOptions = (harness: string, options: HarnessOptions) => {
     const picked = pickedOptionKeysRef.current.get(harness) ?? new Set<string>();
     for (const key of Object.keys(options)) picked.add(key);
@@ -4999,7 +5010,7 @@ function NewChatLandingContent({
   };
   const selectPickerEffort = (effort: string) => {
     const selectionHarness =
-      selectedNativeHarness ?? (sandboxHasModelCatalog ? previewHarness : null);
+      selectedNativeHarness ?? acpHarness ?? (sandboxHasModelCatalog ? previewHarness : null);
     if (!selectionHarness) return;
     const picked = effort === EFFORT_SELECT_NONE ? "" : effort;
     userPickedEffortRef.current = true;
@@ -5255,7 +5266,7 @@ function NewChatLandingContent({
               : undefined
           }
           models={modelSection}
-          modelsFirst={acpHarness !== null}
+          modelsFirst={acpHarness !== null && selectedAgentHasAdvancedSettings}
           efforts={effortSection}
           extra={fusionSections}
         />
@@ -5272,7 +5283,8 @@ function NewChatLandingContent({
     [...harnessEntries, ...agentEntries].map((agent) => {
       const native = nativeCodingAgentForAvailableAgent(agent);
       if (!native) {
-        const harness = agent.id === effectiveAgentId ? pickedHarness : readLastHarness(agent.id);
+        const lastHarness = isAcpHarnessAgent(agent) ? null : readLastHarness(agent.id);
+        const harness = agent.id === effectiveAgentId ? pickedHarness : lastHarness;
         return [agent.id, brainHarnessLabelsAll[harness ?? agent.harness ?? ""] ?? "Default"];
       }
       const saved = readRememberedHarnessOptions(native.harness);
@@ -5694,18 +5706,27 @@ function NewChatLandingContent({
     if (acpHarness === null) return;
     const edited =
       pickerEdits?.agentId === effectiveAgentId && pickerEdits.harness === acpHarness
-        ? pickerEdits.options.model
-        : undefined;
-    const candidates = [
-      userPickedModelRef.current ? null : projectDefaultModel,
-      edited ?? readRememberedHarnessOptions(acpHarness).model,
-    ];
+        ? pickerEdits.options
+        : {};
+    const saved = { ...readRememberedHarnessOptions(acpHarness), ...edited };
+    const candidates = [userPickedModelRef.current ? null : projectDefaultModel, saved.model];
     const offered = candidates.find((id) => acpModelOptions.some((option) => option.id === id));
     setPickedModel(offered ?? "");
-    setPickedEffort("");
+    const effortLevels = agentEffortLevels(acpModelOptions, offered ?? "");
+    const effortCandidates = [
+      userPickedEffortRef.current ? null : projectDefaultEffort,
+      saved.effort,
+    ];
+    setPickedEffort(effortCandidates.find((level) => level && effortLevels.includes(level)) ?? "");
     // As above: seeds on harness, catalog and project default changes, not on each edit.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [acpHarness, acpModelOptions, projectDefaultModel, readRememberedHarnessOptions]);
+  }, [
+    acpHarness,
+    acpModelOptions,
+    projectDefaultModel,
+    projectDefaultEffort,
+    readRememberedHarnessOptions,
+  ]);
   useEffect(() => {
     if (!sandboxDefaultModelsEnabled || !previewHarness) return;
     const edited =
@@ -5942,6 +5963,11 @@ function NewChatLandingContent({
     setPickedHarness(null);
     _setCostControlMode(null);
   }, [info, smartRoutingEnabled, pickedHarness]);
+  // An ACP agent runs on its own harness, whatever an earlier visit picked for it.
+  const acpAgentSelected = isAcpHarnessAgent(selectedAgent);
+  useEffect(() => {
+    if (acpAgentSelected && pickedHarness !== null) setPickedHarness(null);
+  }, [acpAgentSelected, pickedHarness]);
   // Curation replaced the remembered agent: re-seed brain and cost control
   // from the agent that runs.
   useEffect(() => {
@@ -7244,7 +7270,9 @@ function NewChatLandingContent({
         nativeAgentHasCapability(agent, "permissionMode") ||
         selectedNativeHarness === "pi-native" ||
         nativeHarness === "codex-native" ||
-        nativeHarness === "devin-native") &&
+        nativeHarness === "devin-native" ||
+        (acpHarness !== null &&
+          pickerEffortOptions.some((option) => option.value === pickedEffort))) &&
       pickedEffort
         ? pickedEffort
         : null;

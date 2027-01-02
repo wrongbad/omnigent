@@ -32,6 +32,9 @@ const CODEX_NATIVE_WRAPPER = "codex-native-ui";
 const PI_NATIVE_WRAPPER = "pi-native-ui";
 const DEVIN_NATIVE_WRAPPER = "devin-native-ui";
 
+/** The family of a harness whose agent reports its own levels with its model options. */
+export const AGENT_EFFORT_FAMILY = "agent";
+
 // Reasoning-effort ladder per server ``EffortFamily`` (``/v1/harnesses`` →
 // ``capabilities.effort``). Mirrors ``omnigent/util/reasoning_effort.py``;
 // ``codex-native`` is per-model and ``none`` has no ladder, so neither is here.
@@ -102,7 +105,7 @@ export function supportsEffortControl(
     session != null &&
     wrapper == null &&
     session.parentSessionId == null &&
-    effortLevelsForFamily(effortFamily).length > 0
+    (effortFamily === AGENT_EFFORT_FAMILY || effortLevelsForFamily(effortFamily).length > 0)
   );
 }
 

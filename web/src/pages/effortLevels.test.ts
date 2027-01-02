@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { NativeModelOption } from "@/lib/types";
+import { effortFamiliesFromCatalog } from "@/lib/agentLabels";
 
 import {
   effortLevelsForConv,
@@ -378,5 +379,27 @@ describe("effortLevelsForConv with a declared effort family", () => {
       "xhigh",
       "max",
     ]);
+  });
+});
+
+describe("an ACP agent that reports its effort levels", () => {
+  const family = effortFamiliesFromCatalog([
+    { id: "acp:some-agent", capabilities: { effort: "agent" } },
+  ]).acp;
+  const session = { harness: "acp", labels: {} };
+
+  it("offers those levels, whichever model the session is on", () => {
+    const supportedReasoningEfforts = [{ reasoningEffort: "low" }, { reasoningEffort: "high" }];
+    const options = [
+      { id: "a", supportedReasoningEfforts },
+      { id: "b", supportedReasoningEfforts },
+    ];
+    expect(shouldShowEffortPicker(session, family)).toBe(true);
+    expect(effortLevelsForConv(session, options, "b", family)).toEqual(["low", "high"]);
+    expect(effortLevelsForConv(session, options, null, family)).toEqual(["low", "high"]);
+  });
+
+  it("offers none when the agent reports none", () => {
+    expect(effortLevelsForConv(session, [{ id: "a" }], "a", family)).toEqual([]);
   });
 });

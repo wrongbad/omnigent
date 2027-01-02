@@ -5287,7 +5287,7 @@ describe("NewChatLandingScreen", () => {
     ["Grok Build", "grok"],
     ["Jcode", "jcode"],
     ["Kilocode", "acp:kilocode"],
-  ])("preserves %s's Agent Harness setting under Other", async (label, harness) => {
+  ])("offers %s no other harness to run on", async (label, harness) => {
     const agentLabels = await import("@/lib/agentLabels");
     const catalog = vi.spyOn(agentLabels, "useBrainHarnessLabels").mockReturnValue({
       ...agentLabels.BRAIN_HARNESS_LABELS,
@@ -5305,14 +5305,18 @@ describe("NewChatLandingScreen", () => {
           skills: [],
         },
       ]);
+      mockModelQueries(() => DISABLED_QUERY_RESULT);
+      // A pick saved while the menu still offered other harnesses no longer applies.
+      writeLastHarness("a_acp", "codex");
+      authenticatedFetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "conv_acp" }),
+      } as Response);
       renderLanding();
-      openAgentConfig("a_acp");
-      expect(screen.getByTestId("new-chat-landing-config-harness")).toHaveTextContent(label);
-      expect(screen.queryByTestId("new-chat-landing-permission-chip")).toBeNull();
-      pickSelectOption("new-chat-landing-config-harness", "Codex");
-      saveConfig();
-      openAgentConfig("a_acp");
-      expect(screen.getByTestId("new-chat-landing-config-harness")).toHaveTextContent("Codex");
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveTextContent(label);
+      expect(screen.queryByTestId("new-chat-landing-agent-config-a_acp")).toBeNull();
+      const { body } = await submitAndReadBody();
+      expect(body.harness_override).toBeUndefined();
     } finally {
       cleanup();
       catalog.mockRestore();
@@ -5320,9 +5324,10 @@ describe("NewChatLandingScreen", () => {
   });
 
   describe("with a configured ACP agent", () => {
+    const supportedReasoningEfforts = [{ reasoningEffort: "low" }, { reasoningEffort: "high" }];
     const acpModels = [
-      { id: "work/big", displayName: "Big", isDefault: true },
-      { id: "work/small", displayName: "Small" },
+      { id: "work/big", displayName: "Big", isDefault: true, supportedReasoningEfforts },
+      { id: "work/small", displayName: "Small", supportedReasoningEfforts },
     ];
     const renderAcpLanding = (result: Partial<ReturnType<typeof useHostModelOptions>>) => {
       mockAgents([testAgent("a_acp", "akin", { display_name: "Akin", harness: "acp:akin" })]);
@@ -5358,21 +5363,38 @@ describe("NewChatLandingScreen", () => {
       });
     });
 
-    it("shows its model, and lists them all above the harness choices", async () => {
+    it("starts the chat with a reasoning effort the agent offers, and remembers it", async () => {
+      const { unmount } = renderAcpLanding(offered);
+      openAgentModels("a_acp");
+      expect(screen.queryByTestId("new-chat-landing-config-harness")).toBeNull();
+      fireEvent.click(screen.getByTestId("new-chat-landing-agent-effort-high"));
+      closeMenu();
+      unmount();
+      resetLandingDraft();
+
+      renderAcpLanding(offered);
+      const { body } = await submitAndReadBody();
+      expect(body.reasoning_effort).toBe("high");
+    });
+
+    it("lists its models at full height above the harness choices of an agent using it", async () => {
       const agentLabels = await import("@/lib/agentLabels");
       const labels = vi.spyOn(agentLabels, "useBrainHarnessLabels").mockReturnValue({
         ...agentLabels.BRAIN_HARNESS_LABELS,
         "acp:akin": "Akin",
       });
       try {
-        renderAcpLanding(offered);
-        const picker = screen.getByTestId("new-chat-landing-agent-select");
-        expect(picker.textContent).toBe("Big");
-        openAgentModels("a_acp");
+        writeLastHarness("a_polly", "acp:akin");
+        localStorage.setItem(LAST_AGENT_KEY, "a_polly");
+        mockAgents([
+          testAgent("a_polly", "polly", { display_name: "Polly", harness: "claude-sdk" }),
+        ]);
+        mockModelQueries((harness) => (harness === "acp:akin" ? offered : DISABLED_QUERY_RESULT));
+        renderLanding();
+        openAgentModels("a_polly");
         const models = screen.getByTestId("new-chat-landing-agent-models");
         const harnesses = screen.getByTestId("new-chat-landing-config-harness");
         expect(models.compareDocumentPosition(harnesses)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-        // The section keeps its full height, so a long harness list can't hide models.
         expect(models).toHaveClass("shrink-0");
       } finally {
         cleanup();

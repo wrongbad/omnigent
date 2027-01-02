@@ -93,6 +93,7 @@ from omnigent.native.native_policy_hook import decode_json_object_arguments
 from omnigent.policies.builtins._shell import SHELL_TOOLS
 from omnigent.policies.builtins.safety import NATIVE_WRITE_TOOLS, apply_patch_targets
 from omnigent.process_logging import current_process_log_path, display_log_path
+from omnigent.util.reasoning_effort import EFFORT_ORDER
 
 from .sandbox import (
     HarnessSandboxPreparationError,
@@ -165,6 +166,7 @@ _UPDATE_CONFIG_OPTION = "config_option_update"
 # not ``optionId``).
 _AGENT_METHOD_SET_CONFIG_OPTION = "session/set_config_option"
 _CONFIG_OPTION_MODEL = "model"
+_CONFIG_CATEGORY_EFFORT = "thought_level"
 
 # ACP ``session/set_model`` — the model-selection API an agent advertises by
 # returning a ``models`` object from ``session/new`` (``availableModels`` plus
@@ -1014,6 +1016,11 @@ class AcpExecutor(Executor):
         self._active_model: str | None = None
         self._model_config_option_id: str | None = None
         self._initial_model: str | None = None
+        # The agent's reasoning-effort selector: its option id, levels and live value.
+        self._effort_option_id: str | None = None
+        self._effort_levels: list[str] = []
+        self._active_effort: str | None = None
+        self._initial_effort: str | None = None
         # Latches off once an agent proves it can't warm-switch, so we don't
         # retry a failing request on every turn.
         self._model_switch_supported: bool = True
@@ -2292,6 +2299,9 @@ class AcpExecutor(Executor):
         """Forget state that is only valid for the current ACP session."""
         self._session_id = None
         self._initial_model = None
+        self._effort_option_id = None
+        self._effort_levels = []
+        self._active_effort = self._initial_effort = None
         self._system_prompt_sent = False
         self._advertised_models = None
         self._tool_names.clear()
@@ -2547,6 +2557,8 @@ class AcpExecutor(Executor):
                 model_option is None and opt.get("category") == _CONFIG_OPTION_MODEL
             ):
                 model_option = opt
+            if opt.get("category") == _CONFIG_CATEGORY_EFFORT:
+                self._note_effort_option(opt)
         if model_option is None:
             return None
         self._model_config_option_id = model_option["id"]
@@ -2557,6 +2569,52 @@ class AcpExecutor(Executor):
             return None
         self._active_model = current
         return current
+
+    def _note_effort_option(self, option: _AcpJsonObject) -> None:
+        """Record the agent's reasoning-effort selector and its live value."""
+        self._effort_option_id = option["id"]
+        if isinstance(option.get("options"), list):
+            self._effort_levels = [value for value, _ in _select_option_values(option["options"])]
+        current = option.get("currentValue")
+        if isinstance(current, str) and current:
+            self._active_effort = current
+            self._initial_effort = self._initial_effort or current
+
+    async def _select_turn_effort(self, session_id: str, config: ExecutorConfig | None) -> None:
+        """Apply the turn's reasoning effort, or restore the agent's default without one.
+
+        Runs after the model pick, which can change the levels on offer. A level the
+        agent doesn't offer, or refuses, leaves the turn on its current effort.
+        """
+        requested = config.extra.get("reasoning_effort") if config is not None else None
+        default = "default" if "default" in self._effort_levels else self._initial_effort
+        effort = requested or default
+        if self._effort_option_id is None or not effort or effort == self._active_effort:
+            return
+        if effort not in self._effort_levels:
+            logger.warning("acp[%s] agent offers no effort %r", self._config.name, effort)
+            return
+        try:
+            response = await self._rpc(
+                _AGENT_METHOD_SET_CONFIG_OPTION,
+                {
+                    "sessionId": session_id,
+                    "configId": self._effort_option_id,
+                    **self._config_option_value(str(effort)),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 — effort is a preference, not worth a turn
+            logger.warning("acp[%s] effort switch failed: %s", self._config.name, exc)
+            return
+        if "error" in response:
+            logger.warning(
+                "acp[%s] effort %s rejected: %s", self._config.name, effort, response["error"]
+            )
+            return
+        self._active_effort = str(effort)
+        result = response.get("result")
+        if isinstance(result, dict):
+            self._note_config_options(result.get("configOptions"))
 
     async def _apply_model_override(self, session_id: str, model: str | None) -> None:
         """Warm-switch the agent's model via ACP ``session/set_config_option``.
@@ -2671,8 +2729,16 @@ class AcpExecutor(Executor):
     def _model_options(self) -> list[dict[str, object]]:
         """The agent's advertised models as picker rows, marking the reset target."""
         default_model = self._default_model()
+        efforts = [
+            {"reasoningEffort": level} for level in EFFORT_ORDER if level in self._effort_levels
+        ]
         return [
-            {"id": model_id, "displayName": name, "isDefault": model_id == default_model}
+            {
+                "id": model_id,
+                "displayName": name,
+                "isDefault": model_id == default_model,
+                **({"supportedReasoningEfforts": efforts} if efforts else {}),
+            }
             for model_id, name in self._advertised_models or []
         ]
 
@@ -2832,6 +2898,7 @@ class AcpExecutor(Executor):
         if model_error is not None:
             yield model_error
             return
+        await self._select_turn_effort(session_id, config)
 
         candidate_id = messages[-1].get("input_item_id") if messages else None
         input_item_id = candidate_id if isinstance(candidate_id, str) else None

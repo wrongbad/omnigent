@@ -141,7 +141,12 @@ async def test_acp_picker_lists_the_agents_own_models_without_a_curated_list(
     """With no curated shortlist, the picker lists what the agent advertised; repeats are quiet."""
     conv = _conv(harness_override=harness)
     advertised = [
-        {"id": "model-a", "displayName": "Model A", "isDefault": True},
+        {
+            "id": "model-a",
+            "displayName": "Model A",
+            "isDefault": True,
+            "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "high"}],
+        },
         {"id": "model-b", "displayName": "Model B", "isDefault": False},
     ]
     with (

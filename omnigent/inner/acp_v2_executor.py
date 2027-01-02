@@ -879,6 +879,7 @@ class AcpV2Executor(AcpExecutor):
         if model_error is not None:
             yield model_error
             return
+        await self._select_turn_effort(session_id, config)
 
         turn = self._turn = _Turn()
         self._turn_requested = False

@@ -91,7 +91,10 @@ export function effortFamiliesFromCatalog(
   const families: Record<string, string> = {};
   for (const row of rows) {
     const family = row.capabilities?.effort;
-    if (typeof row.id === "string" && typeof family === "string") families[row.id] = family;
+    if (typeof row.id !== "string" || typeof family !== "string") continue;
+    families[row.id] = family;
+    // A session names its harness "acp", whichever configured agent it runs.
+    if (row.id.startsWith("acp:")) families.acp = family;
   }
   return families;
 }

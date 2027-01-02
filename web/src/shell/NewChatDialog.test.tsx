@@ -5358,6 +5358,28 @@ describe("NewChatLandingScreen", () => {
       });
     });
 
+    it("shows its model, and lists them all above the harness choices", async () => {
+      const agentLabels = await import("@/lib/agentLabels");
+      const labels = vi.spyOn(agentLabels, "useBrainHarnessLabels").mockReturnValue({
+        ...agentLabels.BRAIN_HARNESS_LABELS,
+        "acp:akin": "Akin",
+      });
+      try {
+        renderAcpLanding(offered);
+        const picker = screen.getByTestId("new-chat-landing-agent-select");
+        expect(picker.textContent).toBe("Big");
+        openAgentModels("a_acp");
+        const models = screen.getByTestId("new-chat-landing-agent-models");
+        const harnesses = screen.getByTestId("new-chat-landing-config-harness");
+        expect(models.compareDocumentPosition(harnesses)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+        // The section keeps its full height, so a long harness list can't hide models.
+        expect(models).toHaveClass("shrink-0");
+      } finally {
+        cleanup();
+        labels.mockRestore();
+      }
+    });
+
     it("asks the agent again when the picker opens on an old list", () => {
       const refetch = vi.fn();
       renderAcpLanding({ ...offered, isStale: false, refetch });

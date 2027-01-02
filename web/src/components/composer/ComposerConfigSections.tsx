@@ -394,6 +394,8 @@ function ModelCatalogChoices({
  * creator groups) lives here so the surfaces render the same composed menu
  * instead of drifting into separate page-local copies. Pass a section as
  * undefined to omit it; `browseModels={false}` renders the model rows flat.
+ * `modelsFirst` lists every model above the SDK choices, and the menu scrolls as
+ * one: below a long SDK list, the models would shrink to a single visible row.
  */
 export function ComposerConfigSections({
   sdk,
@@ -401,6 +403,7 @@ export function ComposerConfigSections({
   efforts,
   extra,
   browseModels = true,
+  modelsFirst = false,
 }: {
   sdk?: ComposerConfigSection;
   models?: ComposerConfigSection;
@@ -409,10 +412,11 @@ export function ComposerConfigSections({
   // Lead / Effort / Sidekick selectors. Each gets its own separator + header.
   extra?: readonly ComposerConfigSection[];
   browseModels?: boolean;
+  modelsFirst?: boolean;
 }) {
+  const leading = modelsFirst ? [models, sdk] : [sdk, models];
   const sections = [
-    ...(sdk ? [sdk] : []),
-    ...(models ? [models] : []),
+    ...leading.filter((section) => section !== undefined),
     ...(efforts ? [efforts] : []),
     ...(extra ?? []),
   ];
@@ -423,7 +427,11 @@ export function ComposerConfigSections({
           key={section.testId}
           data-testid={section.testId}
           data-model-section={section === models && browseModels ? "" : undefined}
-          className={section === models && browseModels ? "flex min-h-0 flex-col" : "shrink-0"}
+          className={
+            section === models && browseModels && !modelsFirst
+              ? "flex min-h-0 flex-col"
+              : "shrink-0"
+          }
         >
           {index > 0 && <DropdownMenuSeparator />}
           {section === efforts || (browseModels && section.control === "effort-slider") ? (

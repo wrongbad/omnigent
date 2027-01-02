@@ -4709,8 +4709,11 @@ function NewChatLandingContent({
         : [];
     if (selectedAgent?.harness != null && selectedAgent.harness in brainHarnessLabelsAll) {
       const active = pickedHarness ?? selectedAgent.harness;
+      const sdkLabel = brainHarnessLabelsAll[active] ?? active;
+      // An ACP agent that is its own harness would name itself twice and hide its model.
+      const namesItself = acpModelRows.length > 0 && sdkLabel === selectedAgent.display_name;
       return [
-        { label: "SDK", value: brainHarnessLabelsAll[active] ?? active },
+        ...(namesItself ? [] : [{ label: "SDK", value: sdkLabel }]),
         ...acpModelRows,
         ...routingRow,
       ];
@@ -5252,6 +5255,7 @@ function NewChatLandingContent({
               : undefined
           }
           models={modelSection}
+          modelsFirst={acpHarness !== null}
           efforts={effortSection}
           extra={fusionSections}
         />
